@@ -39,6 +39,10 @@ Makefile.
 
 ## Build requirements
 
+For complete cross-platform build, development, testing, and Linux/Codex
+troubleshooting instructions (including `cmd/xfriend-model-core` and `nogui`
+CLI builds), see [docs/BUILD.md](docs/BUILD.md).
+
 - Go **1.26.8** (see `go.mod`)
 - Node.js 22+ only if you use the optional overlay build script
 - Windows: no cgo; WebView2 runs through Go's COM bindings

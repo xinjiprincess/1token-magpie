@@ -1,3 +1,6 @@
+> **本仓库是 Magpie 的 1token_magpie 分支。** 保留上游网关与 Agent 支持，以原生 Go 账号与登录门控替代 1token 插件，品牌为 `1token_magpie`。
+> 完整跨平台构建、测试与开发说明见 [docs/BUILD.md](docs/BUILD.md)，分支改动说明见 [FORK.md](FORK.md)。
+
 <div align="center">
 
 <a href="https://usemagpie.ai/zh/"><img src="site/public/img/icon-256.png" width="112" alt="magpie"></a>

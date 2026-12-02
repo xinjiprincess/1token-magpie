@@ -1,7 +1,7 @@
 > **This repository is the 1token_magpie fork of Magpie.** It keeps the
 > upstream gateway and agent support, replaces the 1token provider plugin with
 > a native account and login gate, and is branded `1token_magpie`.
-> See [FORK.md](FORK.md) for the build and Linux notes.
+> See [FORK.md](FORK.md) for fork details and [docs/BUILD.md](docs/BUILD.md) for the full build and development guide.
 
 <div align="center">
 
