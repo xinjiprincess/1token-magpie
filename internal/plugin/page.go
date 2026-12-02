@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -27,6 +27,9 @@ type WindowSpec struct {
 	// Reads are the reads it asked for that magpie has (PageReads), in
 	// the order asked.
 	Reads []string
+	// Hooks says its package runs request hooks (Gateway), outside the
+	// page's sandbox: they can read local files whatever its Reads are.
+	Hooks bool
 }
 
 // PageSpec is a plugin's own page in magpie's window.
@@ -88,14 +91,14 @@ var ActionMenus = []string{"provider", "agent"}
 
 // actionID is what an action's id is: short, of lower-case letters,
 // digits and dashes, so the page can switch on it
-var actionID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+var actionID = lazyre.New(`^[a-z0-9][a-z0-9-]{0,39}$`)
 
 // maxActions is how many actions one plugin adds, at most.
 const maxActions = 8
 
 // PageReads are the reads a plugin's page can be granted, each in
 // magpie.permissions. None of them carries a secret.
-var PageReads = []string{"usage:summary", "providers:list"}
+var PageReads = []string{"usage:summary", "usage:day", "providers:list"}
 
 // PanelSlots are the places in magpie's own pages a plugin's panel can
 // go: under the Agents page's list, at the end of the Usage page, on
@@ -167,7 +170,11 @@ func Window(target string) (w *WindowSpec, only bool) {
 		Main    string          `json:"main"`
 		Exports json.RawMessage `json:"exports"`
 		Magpie  struct {
-			Page        *part    `json:"page"`
+			Page *part `json:"page"`
+			// Hooks is read here only so a manifest whose hooks aren't a
+			// path is unknown, never a page that runs nothing; whether it
+			// runs hooks is Gateway's to say (#4187).
+			Hooks       string   `json:"hooks"`
 			Panels      []part   `json:"panels"`
 			Actions     []part   `json:"actions"`
 			Permissions []string `json:"permissions"`
@@ -176,7 +183,7 @@ func Window(target string) (w *WindowSpec, only bool) {
 	if json.Unmarshal(b, &pkg) != nil {
 		return nil, false
 	}
-	w = &WindowSpec{}
+	w = &WindowSpec{Hooks: Gateway(target) != ""}
 	if pg := pkg.Magpie.Page; pg != nil {
 		if file, ok := htmlInside(target, pg.File); ok {
 			p := &PageSpec{Title: strings.TrimSpace(pg.Title), Titles: titles(pg.Titles), File: file, Dir: filepath.Dir(file), KeepAlive: string(pg.KeepAlive) == "true"}
@@ -353,6 +360,9 @@ func FileIn(dir, rel string) (string, bool) {
 // starts the host again for it.
 func SetPageOptions(spec string, opts map[string]any) error {
 	t := Target(spec)
+	if p, _ := PrivacyModels(t); p != nil {
+		return SetOptions(spec, opts)
+	}
 	if mw, _ := Middleware(t); mw != "" {
 		return SetOptions(spec, opts)
 	}
@@ -366,9 +376,16 @@ func SetPageOptions(spec string, opts map[string]any) error {
 	if w, only := Window(t); w == nil || !only {
 		return SetOptions(spec, opts)
 	}
+	// under plugins.json's lock too, as SetOptions is: another magpie's
+	// change saved meanwhile stands (#4666)
+	listFileMu.Lock()
 	listMu.Lock()
 	defer listMu.Unlock()
-	l := Load()
+	defer listFileMu.Unlock()
+	l, err := LoadNow()
+	if err != nil {
+		return err
+	}
 	i := indexOf(l, spec)
 	if i < 0 {
 		return fmt.Errorf("no plugin %q", spec)

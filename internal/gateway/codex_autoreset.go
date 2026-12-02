@@ -49,6 +49,7 @@ func (s *Server) autoReset(ctx context.Context, cands []candidate, c candidate, 
 		if out, ok := autoResetOf(ctx, a.Agent, a.User); ok {
 			s.Unrest(x.restKey())
 			x.capped = nil // its windows started again: held no more
+			x.letPast = true
 			return x, out, true
 		}
 	}
@@ -96,6 +97,7 @@ func unhold(order, left []Weighed, c candidate) ([]Weighed, []Weighed) {
 	}
 	w := left[i]
 	w.Unlisted, w.Capped, w.CapBack, w.NoCredits = false, 0, nil, false
+	w.CapAmount, w.CapCount, w.CapUnit = 0, 0, ""
 	return append(slices.Clip(order), w), slices.Delete(slices.Clone(left), i, i+1)
 }
 

@@ -46,19 +46,40 @@ type ModelMove struct {
 }
 
 type Route struct {
-	// callerKey: the gateway key the request came with, so a key held to
-	// a budget, models or accounts is told the routes of its own requests
-	// alone (sessionLatest, #1981)
-	callerKey     string
+	// CallerKey: the gateway key the request came with, by its id and the
+	// name it had then, never its secret: a key held to a budget, models
+	// or accounts is told the routes of its own requests alone
+	// (sessionLatest, #1981), and the Routing page groups the requests by
+	// key (acezan on Discord). None for a request without one.
+	CallerKey     string `json:"callerKey,omitempty"`
+	CallerKeyName string `json:"callerKeyName,omitempty"`
+	// Client: the other computer the request came from (clientOf), by its
+	// address and its name when known; none for one made on this
+	// computer. The Routing page draws each computer's agent apart. The
+	// trace is told to this computer alone (gatewayTrace).
+	Client     string `json:"client,omitempty"`
+	ClientName string `json:"clientName,omitempty"`
+	// ClientFwd: the client the proxy at Client says it passed on (a
+	// forwarding header's address, forwardedFor), which the Routing page
+	// names the request by, as the proxy's word. Only shown: access and
+	// limits are judged by Client.
+	ClientFwd     string `json:"clientFwd,omitempty"`
 	imageTurn     string
 	imageCaller   string
 	imageProvider string
 	// turn: a request of an agent's turn, for the notification that it is
 	// done (turns); dirOf, the folder its body says, read once as a turn
-	// starts; tools, whether its reply called a tool
-	turn          bool
-	dirOf         func() string
-	tools         *toolScan
+	// starts; tools, whether its reply called a tool; offFeed, it left
+	// the trace unfinished (drop, trim) and the route-events feed was
+	// told it went, so it hears no more of it
+	turn    bool
+	offFeed bool
+	dirOf   func() string
+	tools   *toolScan
+	// window: the context window of the model the try under way went to,
+	// known as it goes out, so a request still answering shows how full
+	// its window is (livePrompt) and not only once it is done
+	window        int
 	Seq           int64        `json:"seq"` // the trace's count when it last changed
 	ID            int64        `json:"id"`
 	Time          time.Time    `json:"time"`
@@ -82,8 +103,9 @@ type Route struct {
 	// the request carries, the only one it went to (#1099): Routing says
 	// so, not that it is the only one on for the model (#2639)
 	Compaction string `json:"compaction,omitempty"`
-	// Subagent is a Codex or Claude Desktop subagent's request put on
-	// the model set for its subagents, or kept on the one asked for and why
+	// Subagent is a Codex, Claude Desktop or Antigravity CLI subagent's
+	// request put on the model set for its subagents, or kept on the one
+	// asked for and why
 	Subagent *SubagentPick `json:"subagent,omitempty"`
 	// Moved: the request was served on another model than Model names,
 	// by one of magpie's stand-ins, and why (ModelMove); nil when it went
@@ -114,9 +136,21 @@ type Route struct {
 	Done   bool    `json:"done"`
 	Status int     `json:"status,omitempty"`
 	Error  string  `json:"error,omitempty"`
-	Millis int64   `json:"ms,omitempty"`
-	Tokens int     `json:"tokens,omitempty"`
-	Output int     `json:"out,omitempty"` // of Tokens, the reply's
+	// Fail: why the failure the agent was told failed (toldFail), set
+	// when it was an earlier try's than the last (Try.Earlier, or every
+	// account after it passed over by a middleware): the request's row
+	// pairs Status with it, not with the last try's own Fail (danzi002 on
+	// Discord: an earlier account's 529 server_is_overloaded read
+	// "529 · quota used up" beside the last account's usage limit)
+	Fail string `json:"fail,omitempty"`
+	// Canceled: the agent canceled the request before it was answered
+	// (usage.CanceledBy). Its agent saw no error, so it isn't one of
+	// the errors the page counts. Set as it is done, and as a day's
+	// history is read, for a route kept before it was
+	Canceled bool  `json:"canceled,omitempty"`
+	Millis   int64 `json:"ms,omitempty"`
+	Tokens   int   `json:"tokens,omitempty"`
+	Output   int   `json:"out,omitempty"` // of Tokens, the reply's
 	// Reasoning: of Output, the reply's reasoning, which its speed leaves
 	// out (usage.DecodeOf)
 	Reasoning int `json:"reasoning,omitempty"`
@@ -125,7 +159,7 @@ type Route struct {
 	// counts: streamed replies only (#196)
 	TTFT      int64 `json:"ttft,omitempty"`
 	FirstText int64 `json:"firstText,omitempty"`
-	// FirstReasoning is the start of paced visible reasoning, absent for hidden reasoning.
+	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
 	FirstReasoning  int64 `json:"firstReasoning,omitempty"`
 	ReasoningHidden bool  `json:"reasoningHidden,omitempty"`
 	// Flow: the ms its content took to come (Call.Flow)
@@ -144,6 +178,12 @@ type Route struct {
 	// is unknown (maskingMs)
 	Phase   string `json:"phase,omitempty"`
 	Masking int64  `json:"masking,omitempty"`
+	// Bytes, ContentAt and EstTok: the reply as it reaches the agent
+	// (live.go), the bytes it has had, the epoch ms content last came, and
+	// the output tokens estimated from it, 0 while its pair has no rate
+	Bytes     int64 `json:"bytes,omitempty"`
+	ContentAt int64 `json:"contentAt,omitempty"`
+	EstTok    int   `json:"estTok,omitempty"`
 	// Held: the file name, in HeldDir, of the report saved of a request
 	// magpie held too long before routing it and stopped (giveUp)
 	Held string `json:"held,omitempty"`
@@ -155,12 +195,29 @@ type Route struct {
 	Routed  bool   `json:"routed,omitempty"`
 	// Upstream: the provider an aggregator said answered behind it
 	Upstream string `json:"upstream,omitempty"`
+	// Counted: the model the reply's usage says the request was counted
+	// against, as the last try has it (Usage.Counted)
+	Counted string `json:"counted,omitempty"`
 	// Prompt: what the prompt held, part by part, and the window it went
 	// into (prompt.go)
 	Prompt *Prompt `json:"prompt,omitempty"`
 	// Conv: the conversation a request without a session id is part of,
 	// as a digest of its first user turn (conversationID)
 	Conv string `json:"conv,omitempty"`
+	// ResponseID: the id of the reply object actually released to the
+	// client, as the client read it, set when the route is done. The agent
+	// stores that id with the reply (dsh's replay state), so a request
+	// whose agent keeps it can be found again after the fact even when its
+	// conversation opening is one a fork copied (dshConvs)
+	ResponseID string `json:"responseId,omitempty"`
+	// LastConvs: the ids of the user messages the request's turn carries,
+	// newest first (dshLastConvs): a dsh fork copies its source's opening,
+	// so both answer the same Conv, and a request still answering has no
+	// reply id yet. The turn's messages are what say which branch it is
+	// of, as that branch's own file has them (sessions' TurnConvs, gui's
+	// ownerLast). Only a live route needs them: the history keeps none
+	// (saveRoute)
+	LastConvs []string `json:"lastConvs,omitempty"`
 	// Folder: the last two levels of the folder its agent says it works
 	// in (shortFolder), never the whole path; a request that says none
 	// takes its session's, as said last (#1068)
@@ -174,22 +231,36 @@ type Route struct {
 // RouteUsage is one billable attempt's pricing inputs, kept in routing history.
 // Its JSON keys also read the earlier history that stored full usage records.
 type RouteUsage struct {
-	Provider   string `json:"provider"`
-	Model      string `json:"model"`
-	Input      int    `json:"in"`
-	Output     int    `json:"out"`
-	CacheRead  int    `json:"cache_read,omitempty"`
-	CacheWrite int    `json:"cache_write,omitempty"`
-	Reasoning  int    `json:"reasoning,omitempty"`
+	ProviderKeyID string `json:"providerKeyId,omitempty"`
+	Provider      string `json:"provider"`
+	Model         string `json:"model"`
+	Input         int    `json:"in"`
+	Output        int    `json:"out"`
+	CacheRead     int    `json:"cache_read,omitempty"`
+	CacheWrite    int    `json:"cache_write,omitempty"`
+	Reasoning     int    `json:"reasoning,omitempty"`
 	// CacheUnknown: the vendor counted no cache tokens, so the Routing
 	// page shows no hit rate rather than 0% (Kiro, zeewell on X)
 	CacheUnknown bool `json:"cache_unknown,omitempty"`
+	// Credits is what the reply said the request cost in its plan's
+	// credits (WorkBuddy's usage.credit, #2512), the Routing page's as
+	// the Usage page's; nil when it said none (jiabubu on Discord)
+	Credits *float64 `json:"credits,omitempty"`
+	// Tier and TierServed: the service tier the try went out at and the
+	// one its reply said it ran at, as the ledger's row has them
+	// (usage.Record.TierSent, TierServed): a Fast or Ultrafast call costs
+	// more on the Routing page too (FunnyPartMent on X)
+	Tier       string `json:"tier,omitempty"`
+	TierServed string `json:"tierServed,omitempty"`
 }
 
-// PricingRecord lets the routing view reuse the ledger's effective prices.
-func (u RouteUsage) PricingRecord() usage.Record {
-	return usage.Record{Provider: u.Provider, Model: u.Model, Input: u.Input,
-		Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning}
+// PricingRecord lets the routing view reuse the ledger's effective prices,
+// at at, the request's time: a tier whose rate changes on a date is priced
+// at its day's (catalog.TierTimes).
+func (u RouteUsage) PricingRecord(at time.Time) usage.Record {
+	return usage.Record{Time: at, Provider: u.Provider, ProviderKeyID: u.ProviderKeyID, Model: u.Model, Input: u.Input,
+		Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning,
+		TierSent: u.Tier, TierServed: u.TierServed}
 }
 
 // GroupRef is the routing group a request asked for.
@@ -235,14 +306,20 @@ type NestedRule struct {
 
 // groupRef is the trace's g, with its models ms.
 func groupRef(g provider.Group, ms []provider.Member) *GroupRef {
-	ref := &GroupRef{ID: g.ID, Ref: g.Ref(), Name: g.Name, Routing: g.Routing, Affinity: g.Affinity, Auto: g.Auto, Sink: sinks(g.Sink, g.Routing)}
-	seen := map[string]bool{}
+	ref := &GroupRef{ID: g.ID, Ref: g.Ref(), Name: g.Name, Routing: g.Routing, Affinity: g.Affinity, Auto: g.Auto, Sink: sinks(g.Sinks(), g.Routing)}
+	// Shared places keep groups with no model unique to them in the trace
+	places := slices.Clone(ms)
 	for _, m := range ms {
 		ref.Members = append(ref.Members, m.Spelled())
 		if m.Fast {
 			ref.Fast = append(ref.Fast, ref.Members[len(ref.Members)-1])
 		}
 		ref.Via = append(ref.Via, strings.Join(m.Groups(), ">"))
+		places = append(places, m.Also...)
+	}
+	slices.SortStableFunc(places, func(a, b provider.Member) int { return a.At - b.At })
+	seen := map[string]bool{}
+	for _, m := range places {
 		in := g.ID
 		for _, v := range m.Via {
 			if !seen[v.ID] {
@@ -275,19 +352,25 @@ type Weighed struct {
 	Name     string  `json:"name"` // the provider's
 	Icon     string  `json:"icon,omitempty"`
 	Preset   string  `json:"preset,omitempty"`
-	Who      string  `json:"who,omitempty"` // the account, or the key's name or its masked self
-	Kind     string  `json:"kind"`          // "account", "key", or "provider" when it has one
+	Who      string  `json:"who,omitempty"`  // the account, or the key's name or its masked self
+	User     string  `json:"user,omitempty"` // whose a seat Who names by what it is ("Codex's own sign-in"): its Usage card's user
+	Kind     string  `json:"kind"`           // "account", "key", or "provider" when it has one
 	Agent    string  `json:"agent,omitempty"`
 	Plan     string  `json:"plan,omitempty"`
 	Model    string  `json:"model"`
 	Fixed    string  `json:"fixed,omitempty"` // the effort the group's member it is of is fixed at
 	Fast     bool    `json:"fast,omitempty"`  // the group's member it is of is sent fast
+	Ultra    bool    `json:"ultra,omitempty"` // and Ultrafast, where the account offers it (Group.Ultra, an Ultrafast pick)
 	Routing  string  `json:"routing"`         // its provider's: "", order, rotate, usage
 	Fallback bool    `json:"fallback,omitempty"`
 	Shared   bool    `json:"shared,omitempty"` // its provider has more than one on
 	Known    bool    `json:"known,omitempty"`  // the vendor said what the account has left
 	Learns   bool    `json:"learns,omitempty"` // not known, but its answer will tell
 	Used     float64 `json:"used"`             // share of the allowance counting the model, used
+	// WeekLow: Used is at 90% or more for its week alone, so Smart and Use
+	// before expiry keep it with those that have room rather than for
+	// last (routes.Seat.WeekLow); false under another routing
+	WeekLow bool `json:"weekLow,omitempty"`
 	// Amount of Limit in Unit: the count that share is of, when the
 	// vendor counts it so (WorkBuddy's credits, #659)
 	Amount float64 `json:"amount,omitempty"`
@@ -295,52 +378,127 @@ type Weighed struct {
 	Unit   string  `json:"unit,omitempty"`
 	// Balance is a prepaid wallet's left in Unit (left.bal, #3950): the
 	// Routing page tells the figure, not a share
-	Balance  *float64          `json:"balance,omitempty"`
-	Renews   []time.Time       `json:"renews,omitempty"`   // when those windows renew, the biggest first
+	Balance *float64    `json:"balance,omitempty"`
+	Renews  []time.Time `json:"renews,omitempty"` // when those windows renew, the biggest first
+	// Soon is Renews as Smart sorted by them (left.soon,
+	// Allowance.Renewal): a credit pack's end where it comes before its
+	// window's reset, an auto-used reset, a window not started taken to
+	// run its span from now. Lapse is when the soonest credits left are
+	// lost (left.lapse), Smart's tie-break: the Routing page tells the
+	// order by these, the keys it was sorted by (#5646)
+	Soon     []time.Time       `json:"soon,omitempty"`
+	Lapse    *time.Time        `json:"lapse,omitempty"`
 	Pace     float64           `json:"pace,omitempty"`     // remaining allowance per hour until its window resets
 	Due      *time.Time        `json:"due,omitempty"`      // when the allowance window used for pace resets
 	Tokens   float64           `json:"tokens,omitempty"`   // least used: tokens it served lately
 	Free     bool              `json:"free,omitempty"`     // its model costs nothing there (free first)
+	Expires  *time.Time        `json:"expires,omitempty"`  // free quota by expiry: when a free one's quota is first lost (free, then cheapest: a paid one's too)
 	LateTTFT float64           `json:"lateTtft,omitempty"` // speed first: its ms to the first token lately, 0 if not measured (speed.go)
 	LateTPS  float64           `json:"lateTps,omitempty"`  // speed first: its tokens a second lately, 0 if not told
 	Price    *SeatPrice        `json:"price,omitempty"`    // cheapest first: what its model costs on it now, nil if not known
+	Context  int               `json:"context,omitempty"`  // small context first: its model's context window there, 0 if not known
 	Turn     bool              `json:"turn,omitempty"`     // in turn: it was this one's turn
 	Fit      int               `json:"fit,omitempty"`      // keyFit
 	Speaks   provider.Protocol `json:"speaks,omitempty"`   // a key made for one protocol only
 	Rest     *Rest             `json:"rest,omitempty"`     // resting after a failure, when the request came
 	Unlisted bool              `json:"unlisted,omitempty"`
+	// UseFirst: its provider is set to be used first, which Smart puts
+	// ahead of the other providers' (provider.Provider.UseFirst)
+	UseFirst bool `json:"useFirst,omitempty"`
 	// Window: left out as the request is longer than this, its model's
 	// context window (roomy), unless every one with room is out of its
 	// allowance (#3749)
 	Window int `json:"window,omitempty"`
 	// DueBy: "reset" when Due is when an auto-used Codex reset about to
-	// run out starts the windows again, sooner than they renew (#717)
+	// run out starts the windows again, sooner than they renew (#717);
+	// "expiry" when it is when credits in them expire, sooner than they
+	// renew (Allowance.Pace)
 	DueBy string `json:"dueBy,omitempty"`
+	// Unreached: how many of Renews' windows, the biggest first, Smart
+	// passes over, as what they have left can't be used up before they
+	// renew unless the next one's is used first: the next one ranks it
+	// (left.unreached, #5639)
+	Unreached int `json:"unreached,omitempty"`
 	// Restarts: when that reset starts them again, set when it is sooner
 	// than its biggest window renews — Smart goes by it then (#718)
 	Restarts *time.Time `json:"restarts,omitempty"`
 	// Barred: left out as the user set it not to serve the model, its
 	// own list of models leaving it out (#474)
 	Barred bool `json:"barred,omitempty"`
+	// StandIn: left out as its provider never takes another model's
+	// request (provider.NoStandIn), and a provider not so marked was
+	// planned before it (standInsOut)
+	StandIn bool `json:"standIn,omitempty"`
 	// Held: left out as the gateway key asking may not use its account or
-	// key (#905)
-	Held bool `json:"held,omitempty"`
+	// key (#905), or a routing group it was reached through is held to
+	// other accounts (Group.Accounts): HeldBy names that group
+	Held   bool   `json:"held,omitempty"`
+	HeldBy string `json:"heldBy,omitempty"`
+	// HeldOwn: HeldBy's group names this model on another account of
+	// its provider (Member.Account, EastonXvii on X), rather than holding
+	// the whole group to some
+	HeldOwn bool `json:"heldOwn,omitempty"`
 	// Capped: left out as held at the usage cap the user set on the
 	// account, this cap in percent; Used is then its fullest window's
 	// share, CapBack when the last window at or past it renews
 	Capped  int        `json:"capped,omitempty"`
 	CapBack *time.Time `json:"capBack,omitempty"`
+	// CapTurn: held short of Capped, as its next turn is taken to spend
+	// this many points (nearCapHeld)
+	CapTurn float64 `json:"capTurn,omitempty"`
+	// CapAhead: of CapTurn, what its turns no reading has yet are taken
+	// to spend (turnSpends.ahead)
+	CapAhead float64 `json:"capAhead,omitempty"`
+	// CapAmount: held (Capped) at a window's fixed amount of its own unit
+	// rather than a share: CapCount of it used, in CapUnit
+	CapAmount float64 `json:"capAmount,omitempty"`
+	CapCount  float64 `json:"capCount,omitempty"`
+	CapUnit   string  `json:"capUnit,omitempty"`
+	// PastCap: at or past the usage cap set on it, and not held there as
+	// the request is one the caps don't hold, Claude Code's auto mode
+	// check (capsPass, maoye_eth on X)
+	PastCap bool `json:"pastCap,omitempty"`
 	// NoCredits: held at 100% (Capped), a Codex account the user set not
 	// to spend its credits once its allowance is used up
 	NoCredits bool `json:"noCredits,omitempty"`
+	// ExtraUsage: beside NoCredits, a Claude account held so as it is set
+	// not to spend extra usage, or its extra usage is at the cap set on
+	// its Usage credits (provider.ClaudeExtraUsage)
+	ExtraUsage bool `json:"extraUsage,omitempty"`
 	// Unread: held (Capped) by a careful provider as its usage can't be
 	// told, why: not read yet, the read failed, or too old near its cap
 	// (provider.Provider.CapCareful)
 	Unread string `json:"unread,omitempty"`
-	// Credits: a Codex account that goes on past its allowance on its
-	// credits, and is let spend them: all but used up, it still answers,
-	// and goes before those used up with nothing to go on with
+	// SpendCap: held (Capped, at 100) as the key has spent the spend cap
+	// set on it, in USD: Spent of it over SpendPeriod (day, month or
+	// total, counted from SpendSince). SpendAmount and SpendCur are the
+	// cap as the user typed it and its currency, a cap set in yuan told in
+	// yuan; SpendRate is the yuan a dollar counted at.
+	SpendCap    float64    `json:"spendCap,omitempty"`
+	Spent       float64    `json:"spent,omitempty"`
+	SpendPeriod string     `json:"spendPeriod,omitempty"`
+	SpendSince  *time.Time `json:"spendSince,omitempty"`
+	SpendAmount float64    `json:"spendAmount,omitempty"`
+	SpendCur    string     `json:"spendCur,omitempty"`
+	SpendRate   float64    `json:"spendRate,omitempty"`
+	// Credits: an account that goes on past its allowance on its credits
+	// (spendsCredits: a Codex account let spend them, a plugin's holding a
+	// trial's): all but used up, it still answers, and goes before those
+	// used up with nothing to go on with
 	Credits bool `json:"credits,omitempty"`
+	// CreditsLast: such an account, on its credits now, tried after every
+	// candidate not on its credits: a Codex account the user set to spend
+	// them only after everything else (restLast), or a plugin's, after its
+	// provider's other accounts (creditsBehind)
+	CreditsLast bool `json:"creditsLast,omitempty"`
+	// Busy: the load its plugin reported for the model, a percent over
+	// the user's settings.BusyLoad, so it was tried after every ready
+	// candidate that isn't (restLast)
+	Busy float64 `json:"busy,omitempty"`
+	// CreditsFirst: such an account (Credits) the user set to spend its
+	// credits before another account: all but used up, it keeps its
+	// place, new conversations and kept ones included
+	CreditsFirst bool `json:"creditsFirst,omitempty"`
 	// Rank: its place in its provider's own list of accounts or keys, the
 	// order the provider's page shows and a drag sets (#217); routing may
 	// weigh them in another
@@ -348,6 +506,10 @@ type Weighed struct {
 	// Aside: a key made for another protocol than the keys routed over,
 	// tried only after them
 	Aside bool `json:"aside,omitempty"`
+	// Reserve: an account or key held back, its provider's accounts at
+	// once (provider.AtOnce, this many) taken by those before it in the
+	// user's order: tried, aside, only after they all failed
+	Reserve int `json:"reserve,omitempty"`
 	// NoURL: its keys are all set to this protocol, which its provider has
 	// no URL for, so it was tried on the URLs it has (#1702)
 	NoURL provider.Protocol `json:"noURL,omitempty"`
@@ -358,6 +520,10 @@ type Weighed struct {
 	// from Renews' biggest first: a row says the two together, so of one
 	// window, a Factory account's week and not its month (#1778)
 	UsedRenews *time.Time `json:"usedRenews,omitempty"`
+	// UsedWindow: the name of the window Used is the share of, when more
+	// than one counts the model: the row says it with the share, so a
+	// week's 41% isn't read as the five hours' (Wing8Aqua on X)
+	UsedWindow string `json:"usedWindow,omitempty"`
 	// Sunk: when it was rate limited with quota left, sending it to the
 	// back of an order that sinks (sink.go); nil when it didn't, or the
 	// order doesn't sink
@@ -375,7 +541,10 @@ type Try struct {
 	Fixed string `json:"fixed,omitempty"`
 	// RuleEffort: the reasoning the group's rule asks the member for
 	// (Rule.UseEffort, #2633), which Effort is whatever was asked
-	RuleEffort string    `json:"ruleEffort,omitempty"`
+	RuleEffort string `json:"ruleEffort,omitempty"`
+	// MappedFrom: the level asked for, which the group's member it went
+	// to sends Effort in place of (Group.EffortMaps)
+	MappedFrom string    `json:"mappedFrom,omitempty"`
 	Fast       bool      `json:"fast,omitempty"` // sent in its vendor's fast mode, as the group's member it went to is
 	Start      time.Time `json:"start"`
 	Done       bool      `json:"done"`
@@ -385,11 +554,21 @@ type Try struct {
 	// first text, when it streamed any (#196)
 	TTFT      int64 `json:"ttft,omitempty"`
 	FirstText int64 `json:"firstText,omitempty"`
+	// firstMs: ms from Start to the first content, as it came, while the
+	// try still streams (firstContent); the route-events feed's alone,
+	// TTFT being told once the try is done
+	firstMs int64
 	// SentBy: what sent its request to the vendor when magpie's own
 	// client didn't, so it has no Net and the Routing page says why
 	// (sentBy)
 	SentBy string `json:"sentBy,omitempty"`
-	// FirstReasoning is the start of paced visible reasoning, absent for hidden reasoning.
+	// Entry: how Claude Code ran a Claude subscription's request, "tui" for
+	// its interactive mode or "print" for claude -p, whose cost to the
+	// plan differs; EntryWhy is claudePrint's code for why it was -p
+	// (claude_entry.go). "" for a try that ran no Claude Code.
+	Entry    string `json:"entry,omitempty"`
+	EntryWhy string `json:"entryWhy,omitempty"`
+	// FirstReasoning: ms to the reply's first sign of reasoning, streamed or sealed (a reasoning delta, a reasoning item's or thinking block's start), or to its request going out when the stream didn't show the reasoning being written (firstToken.reasonedFrom); 0 for none.
 	FirstReasoning  int64 `json:"firstReasoning,omitempty"`
 	ReasoningHidden bool  `json:"reasoningHidden,omitempty"`
 	// Flow: the ms its content took to come (Call.Flow)
@@ -401,9 +580,16 @@ type Try struct {
 	Served  string `json:"served,omitempty"`
 	Swapped bool   `json:"swapped,omitempty"`
 	Routed  bool   `json:"routed,omitempty"`
+	// Wire: the model id it went out to the vendor under, when that is
+	// another than Model (usage.Record.Wire): a name the user gave the
+	// model upstream, or the variant a plugin picked
+	Wire string `json:"wire,omitempty"`
 	// Upstream: the provider an aggregator said answered behind it
 	// (OpenRouter's DeepInfra, Novita …)
 	Upstream string `json:"upstream,omitempty"`
+	// Counted: the model its reply's usage says the request was counted
+	// against, when that names one (Usage.Counted)
+	Counted string `json:"counted,omitempty"`
 	// Pin: the upstream the try asked the Cline API to serve it from
 	// (provider.ClinePassAsked), "" when it asked for none
 	Pin string `json:"pin,omitempty"`
@@ -414,8 +600,22 @@ type Try struct {
 	TierServed string `json:"tierServed,omitempty"`
 	Fail       string `json:"fail,omitempty"` // why it failed, as rest tells it
 	Error      string `json:"error,omitempty"`
-	Rest       *Rest  `json:"rest,omitempty"`  // how long it now sits out; none when it was the last to try
-	Again      int64  `json:"again,omitempty"` // ms waited before it was tried again, the last one left
+	// Reviewed: what the group's reviewer made of the answer
+	// (provider.Group.Review): "approved", "redo" (sent back, Error says
+	// why) or "unreviewed" (the reviewer couldn't be asked, and it went
+	// as it was); "" when it wasn't read
+	Reviewed string `json:"reviewed,omitempty"`
+	Rest     *Rest  `json:"rest,omitempty"`  // how long it now sits out; none when it was the last to try
+	Again    int64  `json:"again,omitempty"` // ms waited before it was tried again, the last one left
+	// Passed: it failed with others left, and its provider passes errors
+	// to the agent as they come (provider.Provider.PassErrors): nobody
+	// else was asked and nobody rests for that setting, whatever the
+	// error was
+	Passed bool `json:"passed,omitempty"`
+	// Kept: Again was waited though others were left, because the
+	// conversation is kept on this one for what its vendor cached of it,
+	// so it is asked once more before it moves (keptAgain, jiabubu)
+	Kept bool `json:"kept,omitempty"`
 	// Replan: every member had failed in a way that passes, so after
 	// Again the Replan of them that may answer by then were asked again,
 	// in turn, within the group's Patience (seconds) for the request
@@ -428,9 +628,16 @@ type Try struct {
 	Gone bool `json:"gone,omitempty"`
 	// Earlier: the last try, its allowance run out, whose error the agent
 	// wasn't told: it got the first failure before it that wasn't an
-	// allowance's (Discord, waroy). Whether a try went on is the next
-	// try in Tries, which is appended only as it is asked (#2281)
+	// allowance's (Discord, waroy). Or a member left out as too small,
+	// asked as the last resort, that failed otherwise than as too small:
+	// the agent got the failure that had it asked (#7367). Whether a try
+	// went on is the next try in Tries, which is appended only as it is
+	// asked (#2281)
 	Earlier bool `json:"earlier,omitempty"`
+	// errType: the kind of error the failure's body named (Usage.ErrType),
+	// kept for the one told in place of a later try's (Earlier), so the
+	// row's kind is that failure's and not the later try's
+	errType string
 	// Queued: ms it waited for one of its key's or account's slots, the
 	// provider's MaxConcurrency out already (concurrency.go)
 	Queued int64 `json:"queued,omitempty"`
@@ -475,11 +682,15 @@ type planned struct {
 	// model is, though no other can read it
 	unlisted  []candidate
 	unlistedW []Weighed
+	// routing, when grouped, is the routing a group was planned by: its
+	// own, or the calling key's (keyRouted)
+	routing string
+	grouped bool
 }
 
 func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from provider.Protocol) Weighed {
-	w := Weighed{ID: c.rest, Provider: p.ID, Name: p.Name, Icon: p.Icon, Preset: p.Preset, Model: c.model, Fixed: c.effort, Fast: c.fast,
-		Routing: p.Routing, Fallback: fallback, Shared: c.rest != p.ID, Rank: c.rank, NoURL: c.noURL}
+	w := Weighed{ID: c.rest, Provider: p.ID, Name: p.Name, Icon: p.Icon, Preset: p.Preset, Model: c.model, Fixed: c.effort, Fast: c.fast, Ultra: c.fast && c.ultra,
+		Routing: p.Routing, Fallback: fallback, Shared: c.rest != p.ID, Rank: c.rank, NoURL: c.noURL, Reserve: c.reserve, UseFirst: c.p.UseFirst, PastCap: c.pastCap}
 	switch {
 	case c.p.Account != nil:
 		w.Kind, w.Who, w.Agent, w.Plan = "account", c.p.Account.User, c.p.Account.Agent, c.p.Account.Plan
@@ -498,11 +709,19 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		w.Kind = "provider"
 	}
 	if l, ok := wg.lefts[c.allowanceKey()]; ok {
-		w.Known, w.Used, w.Renews, w.Pace, w.Credits = true, l.used, l.renews, l.pace, l.credits
+		w.Known, w.Used, w.Renews, w.Pace, w.Credits, w.CreditsFirst = true, l.used, l.renews, l.pace, l.credits, l.first
+		w.CreditsLast = wg.behind[c.rest]
+		w.Unreached, w.Soon = l.unreached, l.soon
+		if !l.lapse.IsZero() {
+			lp := l.lapse
+			w.Lapse = &lp
+		}
+		w.WeekLow = l.weekLow && keepsWeek(p.Routing)
 		if !l.fullest.IsZero() {
 			ur := l.fullest
 			w.UsedRenews = &ur
 		}
+		w.UsedWindow = l.fullestName
 		if l.of > 0 {
 			w.Amount, w.Limit, w.Unit = l.amount, l.of, l.unit
 		}
@@ -513,8 +732,11 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		if !l.due.IsZero() {
 			due := l.due
 			w.Due = &due
-			if l.dueRestart {
+			switch {
+			case l.dueRestart:
 				w.DueBy = "reset"
+			case l.dueExpiry:
+				w.DueBy = "expiry"
 			}
 		}
 		if rs := l.restarts; !rs.IsZero() && len(l.soon) > 0 && rs.Equal(l.soon[0]) {
@@ -529,11 +751,17 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 	if wg.free != nil {
 		w.Free = wg.free[c.rest]
 	}
+	if t, ok := wg.expires[c.rest]; ok {
+		w.Expires = &t
+	}
 	if sp, ok := wg.speed[c.restID()]; ok {
 		w.LateTTFT, w.LateTPS = math.Round(sp[0]), math.Round(sp[1]*10)/10
 	}
 	if pr, ok := wg.price[c.restID()]; ok {
 		w.Price = &SeatPrice{Input: pr.in, Output: pr.out, CacheRead: pr.cache, Peak: pr.peak}
+	}
+	if n, ok := wg.window[c.restID()]; ok {
+		w.Context = n
 	}
 	if sinks(p.Sink, p.Routing) {
 		markSunk(&w, c)
@@ -549,11 +777,15 @@ type trace struct {
 	routes []*Route
 	wake   chan struct{}
 	totals Totals
+	// activity is the route-events feed's last changes (route_events.go)
+	activity routeActivityLog
 	// bodies are the last requests' masked bodies, for their prompts'
 	// text (PromptText): in memory only, never in the history
 	bodies []keptBody
 	// turns follows agents' turns, to say when one is done (TurnDone)
 	turns turns
+	// toolRuns are the turns running a tool, for Keep awake (busy.go)
+	toolRuns toolRuns
 	// folders: each session's folder, as its requests said it last, for
 	// the requests that don't say it (a title, a topic check)
 	folders map[string]sessionFolder
@@ -619,10 +851,20 @@ func (t *trace) changed() {
 // Every route of a request begins here, so a held key's own routes are
 // told it: one begun without (begin alone) is told to no held key.
 func (t *trace) beginFor(req *http.Request, r Route) *Route {
-	r.callerKey = access.Caller(req.Context()).KeyID
+	r.CallerKey, r.CallerKeyName = callerKeyOf(req.Context())
+	r.Client, r.ClientName, r.ClientFwd = clientOf(req)
 	rt := t.begin(r)
 	noteRoute(req.Context(), rt)
 	return rt
+}
+
+// callerKeyOf is the gateway key ctx's request came with: its id and name.
+func callerKeyOf(ctx context.Context) (id, name string) {
+	who := access.Caller(ctx)
+	if who.KeyID == "" {
+		return "", ""
+	}
+	return who.KeyID, who.KeyName
 }
 
 func (t *trace) begin(r Route) *Route {
@@ -652,6 +894,7 @@ func (t *trace) begin(r Route) *Route {
 	t.trim()
 	t.changed()
 	rp.Seq = t.seq
+	t.noteActivity(rp, "request_started")
 	return rp
 }
 
@@ -725,7 +968,13 @@ func (t *trace) trim() {
 			}
 			i = 0
 		}
+		gone := t.routes[i]
 		t.routes = slices.Delete(t.routes, i, i+1)
+		if !gone.Done {
+			// a request still going is dropped only past twice traceKeep:
+			// the route-events feed is told it went, as it hears of no end
+			t.noteDropped(gone)
+		}
 	}
 }
 
@@ -737,6 +986,9 @@ func (t *trace) drop(rt *Route) {
 	if i := slices.Index(t.routes, rt); i >= 0 {
 		t.routes = slices.Delete(t.routes, i, i+1)
 		t.changed()
+		if !rt.Done {
+			t.noteDropped(rt)
+		}
 	}
 }
 
@@ -758,6 +1010,7 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	done := r.Done
+	before := activityOf(r)
 	f(r)
 	if r.Done && !done {
 		t.totals.Requests++
@@ -766,10 +1019,17 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 				t.totals.Rerouted++
 			}
 		}
-		if r.Status >= 400 || r.Error != "" {
+		r.Canceled = usage.CanceledBy(r.Status, r.Error)
+		if (r.Status >= 400 || r.Error != "") && !r.Canceled {
 			t.totals.Errors++
 		}
-		t.turns.end(r, r.Status < 400 && r.Error == "" && !r.tools.called(), time.Now())
+		t.turns.end(r, turnFinal(r), time.Now())
+		t.toolRuns.end(r, time.Now())
+		// read: the scan's context is its request's, which keeps the
+		// request on it (inflight's unrouted watch) and so its body; a
+		// socket turn's is the whole conversation, in memory, and 60
+		// routes are kept
+		r.tools = nil
 		if keepsRoutes() {
 			c := *r
 			c.Order = append([]Weighed{}, r.Order...) // [] for none: the GUI reads it as a list
@@ -781,6 +1041,25 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 	}
 	t.changed()
 	r.Seq = t.seq
+	if after := activityOf(r); before != after {
+		t.noteActivity(r, activityChange(before, after))
+	}
+}
+
+// liveBytes writes a reply's running totals on its route (live.go): the
+// bytes the agent has had, when content last came, and its estimated
+// output tokens. Each write wakes the pages waiting, which gather a
+// moment before they read (traceGather), so a stream's many writes reach
+// a page a few times a second, and the last before a pause is not lost.
+func (t *trace) liveBytes(rt *Route, bytes, contentAt int64, est int) {
+	if rt == nil {
+		return
+	}
+	t.mu.Lock()
+	rt.Bytes, rt.ContentAt, rt.EstTok = bytes, contentAt, est
+	t.changed()
+	rt.Seq = t.seq
+	t.mu.Unlock()
 }
 
 // gatewayTrace tells this gateway's routing to another magpie on the same
@@ -976,17 +1255,24 @@ func swapped(sent, served string) bool { return usage.Swapped(sent, served) }
 // request's metadata. Unknown token counts have no price, including failures.
 // What the reply counted of earlier requests (Deferred) is priced as a tier
 // of its own before the request's, which stays last: the prompt is read
-// from the last (promptCounted), and is the request's own.
-func routeUsage(id, model string, u Usage) []RouteUsage {
-	var out []RouteUsage
+// from the last (promptCounted), and is the request's own. So are the
+// calls its advisor made at the vendor, under the advisor's model
+// (advisorRouteUsage, #6977).
+// routeUsage is a try's billable usage, the try having gone out at tier
+// and its reply having said it ran at served (Try.Tier, TierServed). An
+// advisor's calls are rows of their own, at no tier, as in the ledger.
+func routeUsage(id, model, keyID string, u Usage, tier, served string) []RouteUsage {
+	// a plugin's estimate is told, never priced (Usage.real)
+	u = u.real()
+	out := advisorRouteUsage(id, keyID, u)
 	if d := u.Deferred; d != nil && d.Input+d.Output+d.CacheRead+d.CacheWrite > 0 {
-		out = append(out, RouteUsage{Provider: id, Model: model, Input: d.Input, Output: d.Output,
-			CacheRead: d.CacheRead, CacheWrite: d.CacheWrite, Reasoning: d.Reasoning})
+		out = append(out, RouteUsage{Provider: id, ProviderKeyID: keyID, Model: model, Input: d.Input, Output: d.Output,
+			CacheRead: d.CacheRead, CacheWrite: d.CacheWrite, Reasoning: d.Reasoning, Tier: tier, TierServed: served})
 	}
 	if u.Input+u.Output == 0 {
 		return out
 	}
-	return append(out, RouteUsage{Provider: id, Model: model, Input: u.Input, Output: u.Output,
+	return append(out, RouteUsage{Provider: id, ProviderKeyID: keyID, Model: model, Input: u.Input, Output: u.Output,
 		CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning,
-		CacheUnknown: u.cacheNotCounted()})
+		CacheUnknown: u.cacheNotCounted(), Credits: u.Credits, Tier: tier, TierServed: served})
 }

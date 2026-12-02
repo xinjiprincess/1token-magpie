@@ -47,15 +47,17 @@ jobs:
         run: |
           go run github.com/tc-hib/go-winres@v0.3.3 make \
             --in build/windows/winres.json --arch amd64 --out rsrc \
-            --file-version 0.1.2438 --product-version 0.1.2438
+            --file-version 0.1.5445 --product-version 0.1.5445
           mkdir -p dist
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
             -trimpath -buildvcs=false -ldflags="-s -w" \
-            -o dist/magpie-windows-amd64.com ./internal/update/launcher
+            -o internal/update/launcher-amd64.com ./internal/update/launcher
+          cp internal/update/launcher-amd64.com dist/magpie-windows-amd64.com
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
-            -tags production,comlauncher -trimpath -buildvcs=false \
-            -ldflags="-s -w -H windowsgui -X main.version=0.1.2438+1token.20261109" \
+            -tags production,comlauncher,grpcnotrace -trimpath -buildvcs=false \
+            -ldflags="-s -w -H windowsgui -X main.version=0.1.5445+1token.20261203" \
             -o dist/magpie-windows-amd64.exe .
+          rm -f rsrc_windows_*.syso internal/update/launcher-*.com
 
       - uses: actions/upload-artifact@v4
         with:

@@ -6,8 +6,8 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/yetone/magpie/internal/claudebridge"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/tuitools"
 	"github.com/yetone/magpie/pkg/modelcore"
 )
 
@@ -15,8 +15,8 @@ func main() {
 	if provider.TookOpenedURL(os.Args[1:]) {
 		return
 	}
-	if len(os.Args) > 1 && os.Args[1] == "claude-mcp-helper" {
-		if err := claudebridge.RunMCP(os.Args[2:]); err != nil {
+	if len(os.Args) > 1 && (os.Args[1] == "claude-mcp-helper" || os.Args[1] == tuitools.Command) {
+		if err := tuitools.RunMCP(os.Args[2:]); err != nil {
 			os.Exit(1)
 		}
 		return

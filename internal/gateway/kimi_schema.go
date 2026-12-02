@@ -26,10 +26,10 @@ func kimiToolEnumTypes(p provider.Provider, to provider.Protocol, body []byte) [
 	if !isKimi(p, to) {
 		return body
 	}
-	if !bytes.Contains(body, []byte(`"enum"`)) && !bytes.Contains(body, []byte(`"const"`)) {
+	if !bodyHas(body, `"enum"`) && !bodyHas(body, `"const"`) {
 		return body
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := topGet(body, "tools")
 	if !tools.IsArray() || tools.Index <= 0 {
 		return body
 	}
@@ -86,7 +86,7 @@ func isKimi(p provider.Provider, to provider.Protocol) bool {
 	case "api.moonshot.ai", "api.moonshot.cn", "api.kimi.com", "api.kimi.ai":
 		return true
 	}
-	return strings.HasPrefix(p.Preset, "moonshot") || strings.HasPrefix(p.Preset, "kimi")
+	return strings.HasPrefix(p.VendorPreset(), "moonshot") || strings.HasPrefix(p.VendorPreset(), "kimi")
 }
 
 type typeInsert struct {
@@ -95,7 +95,10 @@ type typeInsert struct {
 }
 
 // collectUntypedEnums adds, for each schema under node with an enum or a
-// const and no type, where it opens and the type its values have.
+// const and no type, where it opens and the type it is given: properties
+// or items say it before the values do (a string enum beside items is an
+// array, #3867, as geminiSchemaType reads its keywords first), and the
+// values' own type when no keyword does.
 func collectUntypedEnums(body []byte, node gjson.Result, inSchema bool, ins *[]typeInsert) {
 	switch {
 	case node.IsArray():
@@ -112,6 +115,14 @@ func collectUntypedEnums(body []byte, node gjson.Result, inSchema bool, ins *[]t
 				vals = []gjson.Result{c}
 			}
 			if t := enumType(vals); t != "" {
+				if kt := keywordType(node); kt == "object" || kt == "array" {
+					// properties or items say the type before the
+					// values do: a schema with items and a string
+					// enum given "string" went on with items beside
+					// a string, as a Gemini one did before
+					// geminiSchemaType read its keywords first (#3867)
+					t = `"` + kt + `"`
+				}
 				*ins = append(*ins, typeInsert{node.Index, t})
 			}
 		}
@@ -209,11 +220,18 @@ func valuesType(vals []gjson.Result) string {
 // here. Models that take a range — moonshot-v1-*, kimi-k2-0905-preview,
 // kimi-k2-thinking, kimi-latest — keep what the user set, as does anyone
 // not served by Moonshot or Ark.
+//
+// Kimi Work's plugin (kimi-work) serves Work's models at Kimi's own
+// agent-gw, which locks them the same way: Work's menu names them k3-agent,
+// k3d1-agent (K3.1 Pro) and k2d8-preview (K2.8), and an agent's own
+// temperature failed every request ("kimi work 插件要求temperature 必须为1",
+// ousfifty on X). The plugin's address is plugin://kimi-work, so the host
+// checks above can't see it: the plugin's id says it.
 func kimiLockedSampling(p provider.Provider, to provider.Protocol, body []byte) []byte {
-	if !isKimi(p, to) && !isArk(p) {
+	if !isKimi(p, to) && !isArk(p) && p.PluginProvider() != "kimi-work" {
 		return body
 	}
-	if !kimiLockedSamplingModel(gjson.GetBytes(body, "model").String()) {
+	if !kimiLockedSamplingModel(topGet(body, "model").String()) {
 		return body
 	}
 	return withoutFields(body, "temperature", "top_p")
@@ -221,8 +239,9 @@ func kimiLockedSampling(p provider.Provider, to provider.Protocol, body []byte) 
 
 // kimiLockedSamplingModel is whether the model's server locks temperature
 // and top_p: kimi-for-coding* and k3* on Kimi Code, and kimi-k2.5 and
-// later (kimi-k2.6, kimi-k3, …) on either platform. A leading "vendor/" is
-// ignored.
+// later (kimi-k2.6, kimi-k3, …) on either platform. Kimi Work writes the
+// version's dot as a d (k2d8-preview is K2.8, k3d1-agent K3.1). A leading
+// "vendor/" is ignored.
 func kimiLockedSamplingModel(model string) bool {
 	m := strings.ToLower(model)
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
@@ -244,7 +263,7 @@ func kimiLockedSamplingModel(model string) bool {
 	if major != 2 {
 		return major >= 3
 	}
-	if !strings.HasPrefix(rest, ".") {
+	if !strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, "d") {
 		return false // kimi-k2-thinking, kimi-k2-0905-preview
 	}
 	minor, _ := leadingInt(rest[1:])
@@ -279,16 +298,22 @@ func leadingInt(s string) (int, string) {
 // allOf one as it was (chaosy on Discord, Codex on k3). The type is the
 // one the target's keywords or branches say, a type array when they differ,
 // and every type when nothing does, which Kimi takes as "any". A target
-// that is {}, an anyOf (Kimi refuses a type beside one: "type should be
-// defined in anyOf items instead of the parent schema") or only another
-// $ref is left as Kimi takes it, as is an enum whose values no one type
-// array can hold. Written in place, like kimiToolEnumTypes', after which it
-// runs.
+// that is {} or an anyOf (Kimi refuses a type beside one: "type should be
+// defined in anyOf items instead of the parent schema") is left as Kimi
+// takes it, as is an enum whose values no one type array can hold. A
+// target that is itself a $ref — zod writes one beside what it changed of
+// a reused schema, a format and a description among them — has its chain
+// followed to the target it ends at, for a type beside a $ref is refused
+// too, 400 "At path '$defs.__schema14': when using $ref, type should be
+// defined in the referenced schema instead of the parent schema" (#3205),
+// so the type goes to the chain's end or nowhere; a chain that ends at a
+// ref to nowhere, or never ends, leaves its schemas as they were. Written
+// in place, like kimiToolEnumTypes', after which it runs.
 func kimiToolRefTypes(p provider.Provider, to provider.Protocol, body []byte) []byte {
-	if !isKimi(p, to) || !bytes.Contains(body, []byte(`"$ref"`)) {
+	if !isKimi(p, to) || !bodyHas(body, `"$ref"`) {
 		return body
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := topGet(body, "tools")
 	if !tools.IsArray() || tools.Index <= 0 {
 		return body
 	}
@@ -306,7 +331,9 @@ func kimiToolRefTypes(p provider.Provider, to provider.Protocol, body []byte) []
 
 // collectRefTargets adds, for each local $ref under node (a schema of the
 // tool schema root) whose target Kimi would refuse untyped, where the
-// target opens and the type it is given.
+// target opens and the type it is given. The target is the schema the
+// chain of $refs ends at, the one place a type may go (#3205); a chain
+// that ends at a ref to nowhere, or never ends, adds nothing.
 func collectRefTargets(body []byte, root, node gjson.Result, ins *[]typeInsert) {
 	walkSchema(node, func(s gjson.Result) {
 		ref := s.Get(`\$ref`)
@@ -314,7 +341,24 @@ func collectRefTargets(body []byte, root, node gjson.Result, ins *[]typeInsert) 
 			return
 		}
 		t, ok := refTarget(root, ref.String())
-		if !ok || !t.IsObject() || t.Index <= 0 || t.Index >= len(body) || body[t.Index] != '{' || !untypedForKimi(t) {
+		if !ok {
+			return
+		}
+		for i := 0; ; i++ {
+			r := t.Get(`\$ref`)
+			if r.Type != gjson.String {
+				break
+			}
+			if i > 16 {
+				return
+			}
+			n, ok := refTarget(root, r.String())
+			if !ok {
+				return
+			}
+			t = n
+		}
+		if !t.IsObject() || t.Index <= 0 || t.Index >= len(body) || body[t.Index] != '{' || !untypedForKimi(t) {
 			return
 		}
 		if typ := kimiSchemaType(root, t); typ != "" {
@@ -402,6 +446,13 @@ const allKimiTypes = `["string","number","integer","boolean","object","array","n
 // one (or the ones) its keywords and branches say, every type when they
 // say nothing, and "" for an enum no type Kimi takes beside one can hold.
 func kimiSchemaType(root, s gjson.Result) string {
+	if t := keywordType(s); t == "object" || t == "array" {
+		// properties or items say it before its values do: a schema
+		// with items and a string enum given "string" went on with
+		// items beside a string, as a Gemini one did before
+		// geminiSchemaType read its keywords first (#3867)
+		return `"` + t + `"`
+	}
 	if e := s.Get("enum"); e.IsArray() {
 		return enumType(e.Array())
 	}

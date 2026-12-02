@@ -22,11 +22,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,9 +35,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/beat"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
@@ -55,6 +59,9 @@ type Entry struct {
 	// Options are handed to the plugin as its second argument, as
 	// OpenCode's ["name", {options}] does.
 	Options map[string]any `json:"options,omitempty"`
+	// AutoUpdate is the user's own choice of whether magpie updates it by
+	// itself: "on", "off", or "" for magpie's default (AutoUpdates).
+	AutoUpdate string `json:"autoUpdate,omitempty"`
 }
 
 // List is plugins.json.
@@ -73,6 +80,17 @@ type List struct {
 
 var listMu sync.Mutex
 
+// listFileMu is held through every read a change is made from and its
+// write of plugins.json (the mutators below): the gateway that runs all
+// day and a magpie run from a terminal (`magpie plugin options …`, the
+// plugin manager) are separate processes, and listMu never saw the other
+// one, so the later whole-list write went out with what the other had
+// saved since its read (#4666). Under it every change reads the file
+// afresh, so both changes stand. A lock another magpie holds is waited
+// for up to filelock.Wait, then gone on without, as before there was
+// one; the same shape as mcpauth's fileMu.
+var listFileMu = filelock.Mutex{Path: func() string { return listPath() + ".lock" }}
+
 // bunMu is held through each bun command that changes plugins/ (add,
 // update, remove). Two at once read package.json and bun.lock before
 // either writes them, so one's change is lost (#2002, anganing: after an
@@ -88,7 +106,13 @@ func runBun(ctx context.Context, bun string, args ...string) ([]byte, error) {
 	mendPackageJSON()
 	defer mendPackageJSON()
 	mendDist(ctx, bun)
-	return bunCommand(ctx, bun, Dir(), args...).CombinedOutput()
+	out, err := bunCommand(ctx, bun, Dir(), args...).CombinedOutput()
+	// a dependency no plugin is installed as that Bun couldn't install
+	// fails every command: taken out, and the command run again
+	if err != nil && len(dropBroken(&bunRunError{err, string(out)})) > 0 {
+		out, err = bunCommand(ctx, bun, Dir(), args...).CombinedOutput()
+	}
+	return out, err
 }
 
 // mendPackageJSON cuts what follows plugins/package.json's object off. Bun
@@ -100,6 +124,13 @@ func runBun(ctx context.Context, bun string, args ...string) ([]byte, error) {
 // package.json.broken. A file whose start isn't an object is left alone.
 // installMu held.
 func mendPackageJSON() {
+	cutPackageJSON()
+	// and a spec's token out of what bun keeps of it (#8194)
+	leaveUsersOutOfBun()
+}
+
+// cutPackageJSON is mendPackageJSON's cut. installMu held.
+func cutPackageJSON() {
 	pj := filepath.Join(Dir(), "package.json")
 	b, err := os.ReadFile(pj)
 	if err != nil || json.Valid(b) {
@@ -167,40 +198,79 @@ var pluginsList struct {
 	list List
 }
 
-// list is plugins.json, read now. What it gives is shared and must not be
-// changed; Load gives the mutable copy.
+// list is plugins.json, read now, with no plugins when it can't be read:
+// what it gives is for a reader, and shared, never to be changed. Load
+// gives the mutable copy, and LoadNow the one a change is made from.
 func list() List {
-	if list, managed := managedList(); managed {
-		return list
+	if l, managed := managedList(); managed {
+		return l
 	}
+	l, _ := readList()
+	return mergedBundledPlugins(l, bundledRuntime())
+}
+
+// readListFile is lastgood.Read; a test makes one read of the list fail,
+// as a read can that the write after it doesn't (too many files open).
+var readListFile = lastgood.Read
+
+// readList is plugins.json, read now: no plugins when it isn't there, an
+// error when it is and can't be read (neither it nor its .bak, #1505).
+func readList() (List, error) {
 	path := listPath()
 	// one a crash left all zero (#1505) is its last good generation: the
 	// plugins installed are unknown, never none
-	b, err := lastgood.Read(path, lastgood.JSON)
+	b, err := readListFile(path, lastgood.JSON)
+	if errors.Is(err, fs.ErrNotExist) {
+		return List{}, nil
+	}
 	if err != nil {
 		// Do not cache read failures; a later call will read the file again.
-		return mergedBundledPlugins(List{}, bundledRuntime())
+		return List{}, err
 	}
 	pluginsList.Lock()
 	defer pluginsList.Unlock()
 	if pluginsList.path == path && bytes.Equal(pluginsList.raw, b) {
-		return mergedBundledPlugins(pluginsList.list, bundledRuntime())
+		return pluginsList.list, nil
 	}
 	var l List
 	// Preserve partially decoded values on type errors, as Load has always done.
 	_ = json.Unmarshal(b, &l)
+	// a spec an older version kept with its token is read without it
+	// (#8194); LeaveUsersOut has the file follow
+	leaveUsersOut(&l)
 	pluginsList.path, pluginsList.raw, pluginsList.list = path, b, l
-	return mergedBundledPlugins(l, bundledRuntime())
+	return l, nil
 }
 
 // Load reads plugins.json. What it gives is the caller's to change at every
-// level: the mutators (Add, Remove, SetOff, SetConfig) each get their own
-// copy, so nothing they change reaches what list keeps.
+// level, but a list that can't be read is given as no plugins: a change is
+// made from LoadNow's.
 func Load() List {
-	if list, managed := managedList(); managed {
-		return list
+	return cloneList(list())
+}
+
+// ErrListUnreadable is plugins.json there and not read: what is installed
+// is unknown, never nothing.
+var ErrListUnreadable = errors.New("plugins.json can't be read")
+
+// LoadNow is Load for a change to the list, or for a decision that
+// something isn't on it: one that can't be read now is an error, never no
+// plugins. An add made from that saved a list of its one plugin, every
+// other the user had installed gone with nothing to say so (#8183). Each
+// mutator (Add, Remove, SetOff, SetOptions) gets its own copy, so nothing
+// it changes reaches what list keeps.
+func LoadNow() (List, error) {
+	if l, managed := managedList(); managed {
+		return cloneList(l), nil
 	}
-	l := list()
+	l, err := readList()
+	if err != nil {
+		return List{}, fmt.Errorf("%w (%w); nothing on it was changed", ErrListUnreadable, err)
+	}
+	return cloneList(l), nil
+}
+
+func cloneList(l List) List {
 	return List{Plugins: clonePlugins(l.Plugins), Config: cloneMap(l.Config), Prefer: maps.Clone(l.Prefer)}
 }
 
@@ -256,6 +326,17 @@ func writeWhole(p string, b []byte) error {
 }
 
 func save(l List) error {
+	if err := saveUnseen(l); err != nil {
+		return err
+	}
+	seeList(true)
+	return nil
+}
+
+// saveUnseen writes the list without acknowledging its host inputs
+// A middleware-only write must compare them against the host's old view
+func saveUnseen(l List) error {
+	leaveUsersOut(&l) // never written with a token (#8194)
 	b, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err
@@ -263,24 +344,62 @@ func save(l List) error {
 	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
 		return err
 	}
-	if err := lastgood.Keep(listPath(), lastgood.JSON, 0o600); err != nil {
+	if err := lastgood.KeepEdited(listPath(), lastgood.JSON, 0o600); err != nil { // an edit by hand is theirs
 		return err
 	}
+	// the list an older version kept with a token is the .bak now
+	defer leaveUsersOutOfBak()
 	defer filememo.Forget() // what follows plugins.json looks again (Written)
 	if err := writeWhole(listPath(), append(b, '\n')); err != nil {
 		return err
 	}
-	listSeen.Lock()
-	listSeen.stamp, listSeen.set = listStamp(), true
-	listSeen.Unlock()
 	return nil
 }
 
-// listSeen is plugins.json as this magpie last wrote or read it.
+// listSeen is plugins.json as this magpie last wrote or read it, and
+// what of it the host is handed (hostPart)
 var listSeen struct {
 	sync.Mutex
 	stamp string
+	host  string
 	set   bool
+}
+
+// seeList notes the current list and what the host loads from it
+// A write between the reads must not be recorded as the host's state
+// under an older stamp: the next checkList must replace that host
+func seeList(set bool) {
+	st := seenStamp()
+	hp := hostPartOf()
+	if seenStamp() != st {
+		hp = ""
+	}
+	listSeen.Lock()
+	listSeen.stamp, listSeen.host, listSeen.set = st, hp, set
+	listSeen.Unlock()
+}
+
+// hostPartOf is hostPart; tests land a write between the snapshot reads
+var hostPartOf = hostPart
+
+// hostPart is what of plugins.json the host loads, as text to compare:
+// the whole list, but the options of an InMagpieOnly plugin. startOn
+// hands the host no such plugin, and its middleware reads its options
+// again from plugins.json itself, so a change to them never replaces a
+// host still answering a provider's requests (#7681). Every other field,
+// one added to List later too, is compared.
+func hostPart() string {
+	l := Load()
+	for i, e := range l.Plugins {
+		if InMagpieOnly(Target(e.Spec)) {
+			l.Plugins[i].Options = nil
+		}
+	}
+	b, err := json.Marshal(l)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // listStamp is plugins.json as it is now, and what is installed: bun's
@@ -298,31 +417,89 @@ func listStamp() string {
 	return b.String()
 }
 
+// installedPart is all of a seenStamp except plugins.json's own stamp:
+// bun's installed files and the files of plugins added by their paths
+func installedPart(stamp string) string {
+	_, rest, _ := strings.Cut(stamp, ";")
+	return rest
+}
+
 // hostStale is set when another magpie changed the plugins (magpie plugin
 // add, remove, update or move in a terminal while the app runs): the host
 // running has the old ones loaded.
 var hostStale atomic.Bool
 
-// checkList notices plugins.json changed by another magpie: the host is
-// started again with the plugins as they are, and the providers the other
-// magpie last saw asked for are the ones known meanwhile.
-func checkList() {
+// checkList notices plugins.json changed by another magpie, or a plugin
+// added by its path edited (pathstamp.go): the host is started again with
+// the plugins as they are, and the providers the other magpie last saw
+// asked for are the ones known meanwhile. It says whether they changed.
+func checkList() bool {
 	if _, managed := managedList(); managed {
-		return
+		return false
 	}
-	st := listStamp()
+	st := seenStamp()
 	listSeen.Lock()
+	first := !listSeen.set
 	moved := listSeen.set && listSeen.stamp != st
+	prev, was := listSeen.stamp, listSeen.host
 	listSeen.stamp, listSeen.set = st, true
 	listSeen.Unlock()
-	if !moved {
-		return
+	if !first && !moved {
+		return false
+	}
+	hp := hostPartOf()
+	if seenStamp() != st {
+		hp = ""
+	}
+	listSeen.Lock()
+	if listSeen.stamp == st {
+		listSeen.host = hp
+	}
+	listSeen.Unlock()
+	if first {
+		return false
+	}
+	if installedPart(st) == installedPart(prev) && was != "" && hp == was {
+		return false
 	}
 	provMu.Lock()
 	provCache = nil
 	provMu.Unlock()
 	hostStale.Store(true)
 	changed()
+	return true
+}
+
+// KeepNoticing has a change another magpie makes to the plugins (magpie
+// plugin on, off, add, remove, update, options or use in a terminal) seen
+// here once it is written, as the window's own change is: the host
+// started again, the providers listed anew, and the model lists agents
+// keep in their own files following (OnChange). A plugin's switches
+// (settings' PluginOptions) are handed to the running host instead
+// (noticeOptions), as the window's switch hands them. Until something asked the
+// host, nothing here looked: the first request after a terminal turned a
+// plugin off and on again was answered with the models the plugin listed
+// before, and the agents' files kept them (Zerlight0653 on X). The
+// process serving the gateway runs it until ctx ends; every is how often
+// it looks for a change the watch of plugins.json missed (bun's files
+// under Dir(), a path plugin's own).
+func KeepNoticing(ctx context.Context, every func() time.Duration) {
+	// what an older version kept with a token, kept without it (#8194)
+	LeaveUsersOut()
+	for {
+		// taken before the look, so a write made during it isn't missed
+		written := filememo.Written()
+		if checkList() || noticeOptions(ctx) {
+			// listed again now, as the Plugins page asks its host at once
+			Cached()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-beat.Next(every()):
+		case <-written:
+		}
+	}
 }
 
 // IsPath is whether spec names a file or folder rather than a package,
@@ -334,15 +511,15 @@ func IsPath(spec string) bool {
 	return strings.HasPrefix(spec, "file://") || strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, `\`) || filepath.IsAbs(spec) || driveRooted.MatchString(spec)
 }
 
-var driveRooted = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+var driveRooted = lazyre.New(`^[A-Za-z]:[\\/]`)
 
-var pkgName = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$`)
+var pkgName = lazyre.New(`^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$`)
 
 // gitSpec is a package bun fetches from a git repository, not npm:
 // github:owner/repo[#ref] (gitlab: and bitbucket: alike), a git+https://,
 // git+ssh://, git+file:// or git:// URL, a GitHub, GitLab or Bitbucket
 // page's URL, or owner/repo, GitHub's shorthand.
-var gitSpec = regexp.MustCompile(`^(?:(?:github|gitlab|bitbucket):|git\+[a-z]+://|git://)\S+$|^https?://(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)/\S+$|^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+(?:#\S+)?$`)
+var gitSpec = lazyre.New(`^(?:(?:github|gitlab|bitbucket):|git\+[a-z]+://|git://)\S+$|^https?://(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)/\S+$|^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+(?:#\S+)?$`)
 
 // IsGit is whether spec names a git repository rather than an npm package
 // or a path. The package bun installs from it is named by its own
@@ -361,7 +538,7 @@ func gitName(spec string) string {
 		return ""
 	}
 	for name, s := range pj.Dependencies {
-		if s == spec {
+		if sameSpec(s, spec) {
 			return name
 		}
 	}
@@ -376,6 +553,7 @@ func Name(spec string) string {
 		return spec
 	}
 	if IsGit(spec) {
+		spec = WithoutUser(spec)
 		if n := gitName(spec); n != "" {
 			return n
 		}
@@ -411,29 +589,49 @@ func Target(spec string) string {
 // same package. A package is installed with its scripts left unrun. A
 // community plugin's short or shown name (workbuddy, WorkBuddy) is its
 // package (resolve); the entry gives the package installed.
+// A git address's user part (a token typed as git+https://ghp_…@host/…)
+// is left out of what is installed and kept, and one with a password is
+// refused (keptSpec, #8194).
 func Add(ctx context.Context, spec string) (Entry, error) {
-	spec, err := resolve(ctx, strings.TrimSpace(spec))
+	typed := spec
+	spec, err := keptSpec(spec)
 	if err != nil {
 		return Entry{}, err
 	}
-	return add(ctx, spec, "")
+	if spec, err = resolve(ctx, spec); err != nil {
+		return Entry{}, userLeftOut(typed, err)
+	}
+	if err := RefuseWithdrawn(ctx, spec); err != nil {
+		return Entry{}, err
+	}
+	e, err := add(ctx, spec, "")
+	return e, userLeftOut(typed, err)
 }
 
 // AddExact is Add of a spec that is a package's own (another computer's
-// plugins.json), installed as written, never taken for a name.
-func AddExact(ctx context.Context, spec string) (Entry, error) { return add(ctx, spec, "") }
+// plugins.json), installed as written, never taken for a name. A user
+// part a magpie before #8194 kept is left out, a password with it.
+func AddExact(ctx context.Context, spec string) (Entry, error) {
+	e, err := add(ctx, WithoutUser(strings.TrimSpace(spec)), "")
+	return e, userLeftOut(spec, err)
+}
 
 // add is Add, an npm package installed at the version given when there is
 // one (installAt), its spec kept as given.
 func add(ctx context.Context, spec, version string) (Entry, error) {
-	spec = strings.TrimSpace(spec)
+	spec = WithoutUser(strings.TrimSpace(spec))
 	if spec == "" {
 		return Entry{}, errors.New("no plugin given")
 	}
+	defer beingAdded(spec)()
 	// the package each plugin is before the install, which may take a git
 	// one's name over (one repository in place of another, or of npm's)
+	before, err := LoadNow()
+	if err != nil {
+		return Entry{}, err
+	}
 	was := map[string]string{}
-	for _, x := range Load().Plugins {
+	for _, x := range before.Plugins {
 		was[x.Spec] = Name(x.Spec)
 	}
 	if IsPath(spec) {
@@ -468,17 +666,30 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 		// installed just now for this, and nothing loads it: taken out again
 		if !IsPath(spec) && !slices.Contains(slices.Collect(maps.Values(was)), Name(spec)) {
 			if bun, berr := Bun(ctx); berr == nil {
-				_, _ = runBun(ctx, bun, "remove", "--ignore-scripts", Name(spec))
+				_ = removeDep(ctx, bun, Name(spec))
 			}
 		}
 		return Entry{}, err
 	}
 	if err := ensurePi(ctx, Target(spec)); err != nil {
+		// nothing loads it without pi's agent: taken out again, as above
+		if !IsPath(spec) && !slices.Contains(slices.Collect(maps.Values(was)), Name(spec)) {
+			if bun, berr := Bun(ctx); berr == nil {
+				_ = removeDep(ctx, bun, Name(spec))
+			}
+		}
 		return Entry{}, err
 	}
+	listFileMu.Lock()
 	listMu.Lock()
 	defer listMu.Unlock()
-	l := Load()
+	defer listFileMu.Unlock()
+	// read again under the lock, and never as empty: a list saved from
+	// one not read would hold this plugin alone (#8183)
+	l, err := LoadNow()
+	if err != nil {
+		return Entry{}, err
+	}
 	e := Entry{Spec: spec}
 	name := Name(spec)
 	if i := slices.IndexFunc(l.Plugins, func(x Entry) bool {
@@ -489,8 +700,10 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 		return x.Spec == spec || n == name
 	}); i >= 0 {
 		e.Options = l.Plugins[i].Options
-		// whether they turned it off, which an add never changes
+		// whether they turned it off, which an add never changes, and
+		// whether it updates by itself
 		e.Off = l.Plugins[i].Off
+		e.AutoUpdate = l.Plugins[i].AutoUpdate
 		// a provider id the user picked it for stays its (another version,
 		// or its package from a git repository in place of npm's)
 		for id, s := range l.Prefer {
@@ -505,6 +718,7 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 	if err := save(l); err != nil {
 		return Entry{}, err
 	}
+	settleWaiting()
 	Restart()
 	return e, nil
 }
@@ -535,6 +749,9 @@ func notPlugin(target string) error {
 	if w, _ := Window(target); w != nil {
 		return nil
 	}
+	if p, _ := PrivacyModels(target); p != nil {
+		return nil
+	}
 	var pkg struct {
 		Name    string          `json:"name"`
 		Main    string          `json:"main"`
@@ -559,7 +776,7 @@ func notPlugin(target string) error {
 	}
 	why := fmt.Sprintf("%s isn't an OpenCode or magpie plugin: its package names no file to load (no main or exports in package.json, no index file)", name)
 	if len(pkg.Bin) > 0 && string(pkg.Bin) != "null" {
-		why += ", only a command (bin). If it is an MCP server, add it under Library → MCP servers instead"
+		why += ", only a command (bin). If it is an MCP server, add it under Library › MCP servers instead"
 	}
 	return errors.New(why)
 }
@@ -605,6 +822,7 @@ func Update(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("%s: %w", e.Spec, err))
 		}
 	}
+	settleWaiting()
 	Restart()
 	return errors.Join(errs...)
 }
@@ -614,6 +832,7 @@ func Update(ctx context.Context) error {
 // beside a third party's is each told apart by its own spec, so taking
 // one away or switching it off never reaches the other.
 func indexOf(l List, name string) int {
+	name = WithoutUser(name)
 	if i := slices.IndexFunc(l.Plugins, func(x Entry) bool { return x.Spec == name }); i >= 0 {
 		return i
 	}
@@ -622,11 +841,18 @@ func indexOf(l List, name string) int {
 
 // Remove takes a plugin off the list (and out of plugins/).
 func Remove(ctx context.Context, name string) error {
+	listFileMu.Lock()
 	listMu.Lock()
-	l := Load()
+	l, err := LoadNow()
+	if err != nil {
+		listMu.Unlock()
+		listFileMu.Unlock()
+		return err
+	}
 	i := indexOf(l, name)
 	if i < 0 {
 		listMu.Unlock()
+		listFileMu.Unlock()
 		return fmt.Errorf("no plugin %q", name)
 	}
 	e := l.Plugins[i]
@@ -641,14 +867,17 @@ func Remove(ctx context.Context, name string) error {
 	}
 	l.Plugins = slices.Delete(l.Plugins, i, i+1)
 	maps.DeleteFunc(l.Prefer, func(_, s string) bool { return s == e.Spec })
-	err := save(l)
+	err = save(l)
 	listMu.Unlock()
+	listFileMu.Unlock()
 	if err != nil {
 		return err
 	}
 	if !IsPath(e.Spec) {
-		if bun, err := Bun(ctx); err == nil {
-			_, _ = runBun(ctx, bun, "remove", "--ignore-scripts", Name(e.Spec))
+		// another entry of the same package (a folder's spec aside) still
+		// needs it
+		if bun, err := Bun(ctx); err == nil && !slices.ContainsFunc(l.Plugins, func(x Entry) bool { return !IsPath(x.Spec) && Name(x.Spec) == Name(e.Spec) }) {
+			_ = removeDep(ctx, bun, Name(e.Spec))
 		}
 	}
 	Restart()
@@ -657,9 +886,14 @@ func Remove(ctx context.Context, name string) error {
 
 // SetOff turns a plugin off or back on.
 func SetOff(name string, off bool) error {
+	listFileMu.Lock()
 	listMu.Lock()
 	defer listMu.Unlock()
-	l := Load()
+	defer listFileMu.Unlock()
+	l, err := LoadNow()
+	if err != nil {
+		return err
+	}
 	i := indexOf(l, name)
 	if i < 0 {
 		return fmt.Errorf("no plugin %q", name)
@@ -678,9 +912,14 @@ func SetOff(name string, off bool) error {
 // with it; one switched off leaves the id to the others until it is on
 // again.
 func Prefer(name, id string) error {
+	listFileMu.Lock()
 	listMu.Lock()
 	defer listMu.Unlock()
-	l := Load()
+	defer listFileMu.Unlock()
+	l, err := LoadNow()
+	if err != nil {
+		return err
+	}
 	i := indexOf(l, name)
 	if i < 0 {
 		return fmt.Errorf("no plugin %q", name)
@@ -699,12 +938,24 @@ func Prefer(name, id string) error {
 	return nil
 }
 
+var optionsValidators []func(target string, opts map[string]any) error
+
+// RegisterOptionsValidator adds a subsystem's validation at initialization.
+func RegisterOptionsValidator(check func(target string, opts map[string]any) error) {
+	optionsValidators = append(optionsValidators, check)
+}
+
 // SetOptions sets the options a plugin is handed (a middleware's
 // ctx.options); nil takes them away.
 func SetOptions(name string, opts map[string]any) error {
+	listFileMu.Lock()
 	listMu.Lock()
 	defer listMu.Unlock()
-	l := Load()
+	defer listFileMu.Unlock()
+	l, err := LoadNow()
+	if err != nil {
+		return err
+	}
 	i := indexOf(l, name)
 	if i < 0 {
 		// a short name, as the community's READMEs write it: param-override
@@ -714,10 +965,27 @@ func SetOptions(name string, opts map[string]any) error {
 	if i < 0 {
 		return fmt.Errorf("no plugin %q", name)
 	}
+	target := Target(l.Plugins[i].Spec)
+	for _, check := range optionsValidators {
+		if err := check(target, opts); err != nil {
+			return err
+		}
+	}
 	if len(opts) == 0 {
 		opts = nil
 	}
 	l.Plugins[i].Options = opts
+	if InMagpieOnly(target) {
+		// No part of this plugin runs in the host; its options are read
+		// again inside magpie, without cutting calls on a replaced host
+		// Other host inputs may have changed before or during this save,
+		// so keep the old view until checkList has compared them
+		if err := saveUnseen(l); err != nil {
+			return err
+		}
+		checkList()
+		return nil
+	}
 	if err := save(l); err != nil {
 		return err
 	}
@@ -791,6 +1059,7 @@ func install(ctx context.Context, spec string) error {
 	// before (#2954)
 	_ = refreshGitCache(ctx, spec)
 	mendDist(ctx, bun)
+	before := depsNow()
 	err = bunAdd(ctx, bun, spec)
 	// a @magpie-community package or version npm doesn't have (a new
 	// one waits for an owner to publish it there) comes from the
@@ -798,22 +1067,62 @@ func install(ctx context.Context, spec string) error {
 	// back stays held, as the user's bunfig asks, and a bun this machine
 	// can't run at all can't add it from there either
 	var ue *BunUnstartableError
+	// the version the add is for, when it names one: the dist branch's
+	// newest when it is added from there at "latest"
+	want := strings.TrimPrefix(strings.TrimPrefix(spec, Name(spec)), "@")
+	if IsPath(spec) || IsGit(spec) || !exactVersion.MatchString(want) {
+		want = ""
+	}
 	if name, version, ok := distWanted(spec); ok && err != nil && !minAge.MatchString(err.Error()) && !errors.As(err, &ue) {
-		if derr := installDist(ctx, bun, name, version); derr != nil {
-			return fmt.Errorf("%w (and from the community repo's dist branch: %v)", err, derr)
+		v, derr := installDist(ctx, bun, name, version)
+		if v != "" {
+			want = v
 		}
+		if derr != nil {
+			// both wrapped: what Bun said at either try is read (failedOf)
+			err = fmt.Errorf("%w (and from the community repo's dist branch: %w)", err, derr)
+		} else {
+			err = nil
+		}
+	}
+	// another plugin's package Bun couldn't install, and this one in: the
+	// add is done, and that plugin's row says what is wrong with it
+	// (never over a copy of its own that isn't whole: Bun said
+	// "installed" over it, and may have exited 0)
+	if err != nil && !errors.Is(err, errDistPartial) && othersFailed(err, spec, want) {
+		log.Printf("plugins: %s installed; Bun couldn't install %s: %v", spec, strings.Join(failedOf(err), ", "), err)
 		err = nil
 	}
-	if err == nil {
-		pruneDist()
-		pruneInstallCache()
+	if err != nil {
+		// nothing of a failed add stays: a dependency left in package.json
+		// is installed again at every bun command, and no plugin lists it
+		before.undo()
+		return err
+	}
+	pruneDist()
+	pruneInstallCache()
+	return nil
+}
+
+// bunAdd adds spec to plugins/ with bun, its scripts left unrun. keep
+// are more packages the add is for (a dist tarball's: its spec is a
+// path). installMu held.
+//
+// Bun writes the dependency into package.json before it installs, and
+// exits 1 with it there when any package fails, this one or another. One
+// no plugin is installed as (a failed add's, before that was put back)
+// failed every add after it: taken out, and the add tried again. Here, so
+// every add has it: the dist branch's too (CHENGJIAHEGOXIS on X, v0.1.4205:
+// GoAnyAPI, not on npm, failed from dist over agency-agents).
+func bunAdd(ctx context.Context, bun, spec string, keep ...string) error {
+	err := bunAddOnce(ctx, bun, spec)
+	if err != nil && len(dropBroken(err, append([]string{spec}, keep...)...)) > 0 {
+		err = bunAddOnce(ctx, bun, spec)
 	}
 	return err
 }
 
-// bunAdd adds spec to plugins/ with bun, its scripts left unrun.
-// installMu held.
-func bunAdd(ctx context.Context, bun, spec string) error {
+func bunAddOnce(ctx context.Context, bun, spec string) error {
 	out, err := bunCommand(ctx, bun, Dir(), "add", "--ignore-scripts", spec).CombinedOutput()
 	if err != nil {
 		if hint := missingLibs(string(out)); hint != "" {
@@ -822,7 +1131,7 @@ func bunAdd(ctx context.Context, bun, spec string) error {
 		if ue := wontLoad(bun, err); ue != nil {
 			return fmt.Errorf("bun add %s: %w", spec, ue)
 		}
-		return fmt.Errorf("bun add %s: %v: %s", spec, cantStart(bun, err), lastLines(string(out), 6))
+		return &bunRunError{fmt.Errorf("bun add %s: %v: %s", spec, cantStart(bun, err), bunSaid(string(out), 6)), string(out)}
 	}
 	return nil
 }
@@ -864,7 +1173,7 @@ func installAt(ctx context.Context, pkg, version string) error {
 }
 
 // minAge is bun's word for a version its minimumReleaseAge holds back.
-var minAge = regexp.MustCompile(`minimum-release-age: (\d+) seconds`)
+var minAge = lazyre.New(`minimum-release-age: (\d+) seconds`)
 
 // ageText is a number of seconds as a reader says it: 2 days, 12 hours.
 func ageText(secs string) string {
@@ -994,6 +1303,7 @@ func reinstall(ctx context.Context, spec string) error {
 	if err := refreshGitCache(ctx, spec); err != nil {
 		return err
 	}
+	was := GitCommit(spec)
 	out, err := runBun(ctx, bun, "update", "--ignore-scripts", name)
 	if err != nil {
 		if hint := missingLibs(string(out)); hint != "" {
@@ -1002,24 +1312,58 @@ func reinstall(ctx context.Context, spec string) error {
 		if ue := wontLoad(bun, err); ue != nil {
 			return fmt.Errorf("bun update %s: %w", name, ue)
 		}
-		return fmt.Errorf("bun update %s: %v: %s", name, cantStart(bun, err), lastLines(string(out), 6))
+		return fmt.Errorf("bun update %s: %v: %s", name, cantStart(bun, err), bunSaid(string(out), 6))
 	}
 	// what the checks saw the repository at (the page's, before the
 	// reader pressed update) is what the update was to install: bun
 	// exiting 0 has meant the old commit stayed before, and the reader is
-	// to hear so rather than be told the update is done (#2954)
+	// to hear so rather than be told the update is done (#2954). One
+	// that moved has installed what bun resolved, newer than the answer
+	// when the repository moved on after it (#4802): it isn't told it
+	// stayed because the repository couldn't be asked again.
 	if head := GitHeadCached(spec); head != "" && GitBehind(spec, head) {
 		// the answer stood for a while: the repository may have moved on
 		// again since, so it is asked now before this is reported
 		if now, err := GitHead(ctx, spec, true); err == nil && now != "" {
 			head = now
 		}
-		if GitBehind(spec, head) {
+		if GitBehind(spec, head) && SameCommit(GitCommit(spec), was) {
 			return fmt.Errorf("bun update %s left it at %s, though its repository is at %s", name, short(GitCommit(spec)), short(head))
 		}
 	}
 	return nil
 }
+
+// bunSaid is what a failed bun command said, for its error: every line
+// that says what failed, and its last n lines. Its last lines alone hid
+// it: Bun names the package it couldn't install before "Saved lockfile",
+// the added package and its summary, so "Failed to install 1 package"
+// came with no word of which (CHENGJIAHEGOXIS on X, v0.1.4210). Blank
+// lines are left out.
+func bunSaid(s string, n int) string {
+	s = ansi.ReplaceAllString(strings.ReplaceAll(s, "\r\n", "\n"), "")
+	var ls []string
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimRight(l, " \t\r"); strings.TrimSpace(l) != "" {
+			ls = append(ls, l)
+		}
+	}
+	var out []string
+	said := 0
+	for i, l := range ls {
+		switch {
+		case i >= len(ls)-n:
+			out = append(out, l)
+		case said < 8 && bunFailLine.MatchString(l):
+			out = append(out, l)
+			said++
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// bunFailLine is a line of Bun's output that says something failed.
+var bunFailLine = lazyre.New(`(?i)\b(?:error|failed|unexpected|refusing|permission denied)\b|^E[A-Z]{2,}\b`)
 
 func lastLines(s string, n int) string {
 	ls := strings.Split(strings.TrimSpace(s), "\n")
@@ -1035,6 +1379,11 @@ func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 
 // env is the plugins' environment: magpie's, with its proxy.
 func env() []string { return netproxy.Env(os.Environ()) }
+
+// dlEnv is env for a program that downloads plugins (bun add, update and
+// remove, git): plugin downloads' proxy where Settings sets one
+// (netproxy.EnvDownloads), never the one a plugin's requests take.
+func dlEnv() []string { return netproxy.EnvDownloads(os.Environ()) }
 
 // Version is the version of the package spec installed (or checked out
 // at its path), "" when there is none.

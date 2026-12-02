@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +29,9 @@ import (
 type Method struct {
 	Type  string `json:"type"`
 	Label string `json:"label"`
+	// Labels is Label by the window's language ("zh", "zh-TW", "ja",
+	// "de"), magpie's own field beside OpenCode's (host.js byLang)
+	Labels map[string]string `json:"labels,omitempty"`
 	// Placeholder is the hint an "api" method gives in its key's field
 	// (magpie's own field: OpenCode's says "API key")
 	Placeholder string `json:"placeholder,omitempty"`
@@ -34,7 +39,15 @@ type Method struct {
 	Keyless bool `json:"keyless,omitempty"`
 	// Disabled is a host policy restriction, present only in managed catalogs.
 	Disabled bool `json:"disabled,omitempty"`
+	// KeyAsked is an "api" method whose own prompts ask its key: its
+	// authorize turns their answers into it (host.js keyAsked), so no key
+	// is asked beside them.
+	KeyAsked bool `json:"keyAsked,omitempty"`
 }
+
+// NoKey is whether an "api" method is signed in to with no key of
+// magpie's asking: keyless, or its prompts ask the key.
+func (m Method) NoKey() bool { return m.Keyless || m.KeyAsked }
 
 // KeyTitle is what an "api" method's key is asked as: its label, as
 // OpenCode's dialog titles it, unless that only says "API key" (or
@@ -98,6 +111,16 @@ type Model struct {
 	// kind: an embedding's {"text": false} gives no Outputs and is still
 	// said (#3279), where a model said nothing of gives none and isn't
 	OutputsSaid bool `json:"outputsSaid,omitempty"`
+	// Temperature is whether the model takes temperature and top_p, where
+	// something said so: the config model's temperature (Factory's OpenAI
+	// route, plugins#154), models.dev's own, or the models hook's. Unsaid
+	// is nil, which keeps what the client sent.
+	Temperature *bool `json:"temperature,omitempty"`
+	// InputsSaid is whether capabilities.input is someone's word on what
+	// the model takes (models.dev, the config, the plugin's own models
+	// hook): the host's default for a config model said nothing of, input
+	// {"text": true} alone, is nobody's word (#1595, #4436)
+	InputsSaid bool `json:"inputsSaid,omitempty"`
 	// Fast is set by the plugin on a model it runs in its vendor's fast
 	// mode when the request says service_tier "priority" (m.fast: Cursor's
 	// plugin from 0.2.2, for a model Cursor has a fast variant of)
@@ -116,6 +139,23 @@ type Model struct {
 	// itself when asked in plain words (m.searches: Trae's search model),
 	// which magpie may then search with for other models.
 	Searches bool `json:"searches,omitempty"`
+	// SearchTool is set by the plugin on a model its upstream runs a web
+	// search tool for, offered on the model's Anthropic or Responses API
+	// (m.searchTool): Provider.Searches for that model alone, for a
+	// provider only some of whose models search (Command Code's, #1836).
+	SearchTool bool `json:"searchTool,omitempty"`
+	// Tag is the plugin's own few words on the model (m.tag: "1M context",
+	// "fast, cheap"), drawn beside its load badge to tell it apart (Axel
+	// Burks on Discord). The host gives it as one line of plain text of at
+	// most 16 characters; "" is none.
+	Tag string `json:"tag,omitempty"`
+	// Also are the AI SDK packages of the other APIs the plugin says its
+	// vendor serves the model on besides its own (NPM), as the packages
+	// name them (m.also: Open Design's amr-link serves every model on
+	// chat completions, Responses and Anthropic's messages, plugins#888).
+	// A client's request on one of them is relayed there as it was sent,
+	// not translated to the model's own API (gaubeebangeel on X).
+	Also []string `json:"also,omitempty"`
 }
 
 // Provider is a provider a plugin signs in to.
@@ -134,6 +174,25 @@ type Provider struct {
 	// Checkin says the plugin presses its vendor's daily check-in for each
 	// account (auth.checkin)
 	Checkin bool `json:"checkin,omitempty"`
+	// Calls says the plugin lists each account's calls made outside
+	// magpie, for the Usage page (auth.calls)
+	Calls bool `json:"calls,omitempty"`
+	// Actions says the plugin runs the buttons its usage cards name, on
+	// the user's click (auth.action; Usage.Actions)
+	Actions bool `json:"actions,omitempty"`
+	// Renews says the plugin renews its accounts' sign-ins through magpie
+	// (auth.refresh) and lets the gateway's magpie do it in the background
+	// as each comes due (auth.keepAlive not false); RenewLead is how long
+	// before a token expires it is due, in milliseconds (auth.refreshLead,
+	// 5 minutes when not said), as the host reckons it (RenewAt).
+	Renews    bool  `json:"renews,omitempty"`
+	RenewLead int64 `json:"renewLead,omitempty"`
+	// Rotating is the auth hook declaring that the vendor spends a refresh
+	// token once (auth.rotating): renewed, the old one is refused
+	// (invalid_grant). Two computers holding a copy would race to renew it
+	// and the loser is signed out for good, so its sign-ins are never
+	// carried by a backup or a sync (provider.CollectSignIns, #5583).
+	Rotating bool `json:"rotating,omitempty"`
 	// Options are the switches the plugin declares for the provider
 	// (auth.options, #2038), as the host checked them
 	Options []Option `json:"options,omitempty"`
@@ -146,11 +205,18 @@ type Provider struct {
 	// offered on its Anthropic or Responses API by itself, as a custom
 	// provider's Searches does (#825): its config hook set searches on it
 	// (#2027), for a plugin in front of Claude's or Codex's API.
-	Searches  bool    `json:"searches,omitempty"`
-	SignedIn  bool    `json:"signedIn"`
-	AuthType  string  `json:"authType"`
-	AccountID string  `json:"accountId"`
-	Models    []Model `json:"models"`
+	Searches bool `json:"searches,omitempty"`
+	// DeferredTools says the provider's upstream takes Claude Code's
+	// deferred tools on its Anthropic API as Anthropic's does: a tool
+	// marked defer_loading, a tool_reference in a tool_result, the
+	// tool_addition blocks. Its config hook set deferredTools on it. A
+	// plugin that doesn't say so is sent them declared (#7350): a plugin
+	// that writes the tools into its vendor's prompt reads none of them.
+	DeferredTools bool    `json:"deferredTools,omitempty"`
+	SignedIn      bool    `json:"signedIn"`
+	AuthType      string  `json:"authType"`
+	AccountID     string  `json:"accountId"`
+	Models        []Model `json:"models"`
 	// FellBack says the plugin's models hook couldn't fetch its vendor's
 	// list and gave the default one back.
 	FellBack bool `json:"fellBack,omitempty"`
@@ -162,12 +228,29 @@ type Provider struct {
 	Accounts []Account `json:"accounts"`
 	// Single is the auth hook declaring that sign-in replaces one identity.
 	Single bool `json:"single,omitempty"`
+	// Importable says the plugin takes accounts from a file the user picks
+	// (auth.import, magpie's own hook); ImportFrom is which file, as the
+	// plugin says it, and ImportFroms the same in other languages.
+	Importable  bool              `json:"importable,omitempty"`
+	ImportFrom  string            `json:"importFrom,omitempty"`
+	ImportFroms map[string]string `json:"importFroms,omitempty"`
+	// CLI is the vendor CLI the plugin runs through and can install itself
+	// (auth.cli, magpie's own hook): a sign-in on a machine without it,
+	// magpie in a container above all, installs it first (CLIInstalled,
+	// InstallCLI). nil for a plugin that names none.
+	CLI *CLI `json:"cli,omitempty"`
 	// MaxConcurrency is how many requests the plugin says each of its
 	// accounts takes at once (magpie's own field, which OpenCode ignores:
 	// the auth hook's maxConcurrency, else package.json's
 	// magpie.maxConcurrency); 0 for none said. The user's setting on the
 	// provider goes over it.
 	MaxConcurrency int `json:"maxConcurrency,omitempty"`
+	// MaxAccounts is how many of its accounts the plugin says may take
+	// requests at the same time (the auth hook's maxAccounts, else
+	// package.json's magpie.maxAccounts: a vendor that blocks an address
+	// asking for more accounts at once); 0 for none said. The user's
+	// setting on the provider goes over it.
+	MaxAccounts int `json:"maxAccounts,omitempty"`
 }
 
 // Option is a switch a plugin declares for its provider (auth.options,
@@ -182,6 +265,20 @@ type Option struct {
 	// Confirm is asked before the switch is turned on, when the plugin
 	// says turning it on does something the user should agree to
 	Confirm string `json:"confirm,omitempty"`
+	// Labels, Descriptions and Confirms are the same words in the window's
+	// other languages, by its language ("zh", "zh-TW", "ja", "de"), as a
+	// page's Titles are (plugins#590); the plain ones are the fallback
+	Labels       map[string]string `json:"labels,omitempty"`
+	Descriptions map[string]string `json:"descriptions,omitempty"`
+	Confirms     map[string]string `json:"confirms,omitempty"`
+	// FiltersModels says the plugin's model list leaves models out while
+	// the switch is on (WorkBuddy's "Free models only"): the editor says
+	// so by the models
+	FiltersModels bool `json:"filtersModels,omitempty"`
+	// Placement is where the editor draws the switch: "top" under the
+	// accounts, above Routing, for a switch about the whole plugin
+	// (#5269); "" under the models
+	Placement string `json:"placement,omitempty"`
 }
 
 // OptionOn is option o of a provider as it stands with the user's values
@@ -203,9 +300,69 @@ func SetProviderOptions(ctx context.Context) error {
 		forgetProviders()
 		return nil
 	}
-	err := Call(ctx, "setProviderOptions", map[string]any{"options": settings.Load().PluginOptions}, nil)
+	opts := settings.Load().PluginOptions
+	err := Call(ctx, "setProviderOptions", map[string]any{"options": opts}, nil)
+	if err == nil {
+		noteHanded(opts)
+	}
 	forgetProviders()
 	return err
+}
+
+// handedOpts are the user's option values the running host was last
+// handed, by its init or setProviderOptions, as JSON: what noticeOptions
+// compares settings' PluginOptions with. One host runs at a time, and a
+// host started anew records its own.
+var handedOpts struct {
+	sync.Mutex
+	json string
+	set  bool
+}
+
+func noteHanded(opts map[string]map[string]bool) {
+	b, err := json.Marshal(opts)
+	handedOpts.Lock()
+	handedOpts.json, handedOpts.set = string(b), err == nil
+	handedOpts.Unlock()
+}
+
+// noticeOptions hands the running host the user's option values when
+// settings.json has others than it was handed. `magpie plugin options` in
+// a terminal writes them from another process, whose host (if any) isn't
+// this one's, so the running plugin went on with the old values until it
+// was restarted (jjaychen1e, plugins#1402); the window's switch hands them
+// over itself (POST /api/settings/plugin-option). An unreadable
+// settings.json is no change: its values are unknown, not none. With no
+// host up, the next one reads them at its init. The host's lock is waited
+// for only when the values differ. It says whether the host was handed
+// new values.
+func noticeOptions(ctx context.Context) bool {
+	handedOpts.Lock()
+	set, was := handedOpts.set, handedOpts.json
+	handedOpts.Unlock()
+	if !set {
+		return false
+	}
+	s, err := settings.SharedChecked()
+	if err != nil {
+		return false
+	}
+	b, err := json.Marshal(s.PluginOptions)
+	if err != nil || string(b) == was {
+		return false
+	}
+	if !Running() {
+		// unless a host started since, and recorded its own
+		handedOpts.Lock()
+		if handedOpts.json == was {
+			handedOpts.set = false
+		}
+		handedOpts.Unlock()
+		return false
+	}
+	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return SetProviderOptions(c) == nil
 }
 
 // Account is one account a provider is signed in to: Key is where
@@ -239,7 +396,59 @@ var (
 	// provSettling is set while Settle runs: no refresh starts, nor goes
 	// on to a newer invalidation, to start a host in a folder going away.
 	provSettling bool
+	// provOwn is set by an invalidation of magpie's own (a plugin added,
+	// an account signed in from magpie) since the last listing began,
+	// which is listed at once; one the host told (forgetProvidersBy)
+	// waits its turn (relistWait). provEnd is when the last listing
+	// ended, and provStreak how many began, each this soon after the one
+	// before, for what the host told alone. provWaiting is set while a
+	// listing waits its turn.
+	provOwn     bool
+	provEnd     time.Time
+	provStreak  int
+	provWaiting bool
+	// provDone is closed when the background listing under way (provBusy)
+	// ends, for WaitListed
+	provDone chan struct{}
 )
+
+// What the host tells (a plugin saving a sign-in) starts listings again
+// at this pace at most: the first relistFree of a streak at once, then
+// relistStep, doubled each time, up to relistMost. A listing that begins
+// within relistGap of the last one's end is in its streak. Each listing
+// asks every plugin its models, and a plugin's models hook may download
+// its vendor's whole catalog: a host telling of a save as each listing
+// ran had every plugin listed again at once, without end (JackChen on
+// Discord: 5 GB in minutes).
+var (
+	relistGap  = 10 * time.Second
+	relistFree = 2
+	relistStep = time.Second
+	relistMost = 10 * time.Minute
+)
+
+// relistWait is how long the listing about to begin waits, under
+// provMu: none for magpie's own invalidation, else its place in the
+// streak of listings the host's events began.
+func relistWait() time.Duration {
+	if provOwn {
+		provOwn, provStreak = false, 0
+		return 0
+	}
+	if !provEnd.IsZero() && time.Since(provEnd) < relistGap {
+		provStreak++
+	} else {
+		provStreak = 0
+	}
+	if provStreak < relistFree {
+		return 0
+	}
+	d := relistStep
+	for i := relistFree; i < provStreak && d < relistMost; i++ {
+		d *= 2
+	}
+	return min(d, relistMost)
+}
 
 func providersPath() string { return filepath.Join(settings.Dir(), "plugin-providers.json") }
 
@@ -253,22 +462,52 @@ func ListedAt() (time.Time, bool) {
 	return st.ModTime(), true
 }
 
-func forgetProviders() {
+func forgetProviders() { forgetProvidersBy(false) }
+
+// forgetProvidersBy has the plugins listed again. One magpie made
+// stops a listing under way and is listed at once; one the host told
+// lets the listing under way end, and the next waits its turn
+// (relistWait): a save a plugin made as it was being listed stopped that
+// listing and began the next, which saved again.
+func forgetProvidersBy(host bool) {
 	provMu.Lock()
 	provGood = false
 	provTried = false
 	provEpoch++
-	if provCancel != nil {
-		provCancel()
+	if !host {
+		provOwn = true
+		if provCancel != nil {
+			provCancel()
+		}
 	}
 	provMu.Unlock()
+}
+
+// listFailed is whether the plugins' last list said the provider's
+// account at key fell back to its defaults or failed: a sign-in saved
+// again may be what it lacked.
+func listFailed(provider, key string) bool {
+	provMu.Lock()
+	defer provMu.Unlock()
+	for _, p := range provCache {
+		if p.ID != provider {
+			continue
+		}
+		for _, a := range p.Accounts {
+			if a.Key == key && (a.FellBack || a.ListError != "") {
+				return true
+			}
+		}
+		return p.FellBack || p.ListError != ""
+	}
+	return false
 }
 
 // Providers asks the plugins for their providers, starting the host if
 // need be, and keeps the answer for Cached.
 func Providers(ctx context.Context) ([]Provider, error) {
 	var ps []Provider
-	if err := Call(ctx, "providers", map[string]any{"proxies": listingProxies()}, &ps); err != nil {
+	if err := Call(ctx, "providers", listingArgs(), &ps); err != nil {
 		return nil, err
 	}
 	ps = commitProviders(ps, nil)
@@ -280,13 +519,21 @@ func Providers(ctx context.Context) ([]Provider, error) {
 // epoch, when given, is the invalidation the read began under: a newer
 // one that went by meanwhile stands, and ps is then only given back.
 func commitProviders(ps []Provider, epoch *uint64) []Provider {
+	ps, _ = keepProviders(ps, epoch)
+	return ps
+}
+
+// keepProviders is commitProviders, and gives the list kept before too
+// when the one kept now is another: nil when it is the same, nothing was
+// kept before, or a newer invalidation stood.
+func keepProviders(ps []Provider, epoch *uint64) (kept, before []Provider) {
 	// Serialize publishers without blocking Cached on Windows rename retries.
 	provWriteMu.Lock()
 	defer provWriteMu.Unlock()
 	provMu.Lock()
 	if epoch != nil && provEpoch != *epoch {
 		provMu.Unlock()
-		return ps
+		return ps, nil
 	}
 	ps = keepListed(ps, provCache)
 	ps = keepUnloaded(ps, provCache)
@@ -306,8 +553,9 @@ func commitProviders(ps []Provider, epoch *uint64) []Provider {
 	}
 	if err != nil || !sameList(was, b) {
 		listed()
+		return ps, was
 	}
-	return ps
+	return ps, nil
 }
 
 // sameList reports whether the providers was and the list b marshals to
@@ -338,10 +586,12 @@ var (
 // under still stood. Tests replace it to stall or fail an ask without Bun.
 var refreshProviders = func(ctx context.Context, epoch uint64) error {
 	var ps []Provider
-	if err := callWithTimeout(ctx, "providers", map[string]any{"proxies": listingProxies()}, &ps, refreshDeadline); err != nil {
+	if err := callWithTimeout(ctx, "providers", listingArgs(), &ps, refreshDeadline); err != nil {
 		return err
 	}
-	commitProviders(ps, &epoch)
+	if kept, before := keepProviders(ps, &epoch); before != nil {
+		relisted(before, kept)
+	}
 	return nil
 }
 
@@ -381,10 +631,26 @@ func refreshProvidersWithRetry(ctx context.Context, epoch uint64) {
 func refreshProvidersInBackground(ctx context.Context, epoch uint64) {
 	defer refreshing.Done()
 	for {
-		if Running() || HasBun() {
+		provMu.Lock()
+		wait := relistWait()
+		provWaiting = wait > 0
+		provMu.Unlock()
+		if wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				// magpie's own change (listed at once) or Settle: the
+				// loop below goes on to it, or ends
+			}
+			provMu.Lock()
+			provWaiting = false
+			provMu.Unlock()
+		}
+		if ctx.Err() == nil && (Running() || HasBun()) {
 			refreshProvidersWithRetry(ctx, epoch)
 		}
 		provMu.Lock()
+		provEnd = time.Now()
 		provCancel()
 		if provEpoch != epoch && !provGood && !provTried && !provSettling {
 			epoch = provEpoch
@@ -394,15 +660,69 @@ func refreshProvidersInBackground(ctx context.Context, epoch uint64) {
 			continue
 		}
 		provBusy, provCancel = false, nil
+		close(provDone)
 		provMu.Unlock()
 		return
 	}
+}
+
+// WaitListed waits, up to ctx, for the plugins' answer to the latest
+// change of them or their sign-ins: at once when what Cached keeps is
+// that answer, else for the background listing Cached begins (or the one
+// under way) to end. It asks nothing itself: the listing is the one
+// every caller waiting shares, started at the pace relistWait keeps. A
+// caller that asked the plugins directly instead (OnSignIn's handler,
+// told of an account it couldn't find) began a listing of every plugin
+// for each thing a host said, beside the paced one (#8064).
+func WaitListed(ctx context.Context) {
+	Cached()
+	provMu.Lock()
+	busy, done := provBusy, provDone
+	provMu.Unlock()
+	if !busy {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+// Relisting is whether the plugins are being listed again after a change
+// of them or their sign-ins, and the answer isn't in: what Cached gives
+// meanwhile is the list from before the change. A sign-in just made had
+// its provider offer the models from before it, its defaults, until a
+// page read again once the listing was in (#8562).
+func Relisting() bool {
+	provMu.Lock()
+	defer provMu.Unlock()
+	return provBusy && !provGood
 }
 
 // ProxyFor is the proxy choice (netproxy.With's) of the provider's
 // account at key, or of the provider for key "": set by the providers
 // magpie keeps, which know them.
 var ProxyFor func(provider, key string) string
+
+// ListingOff is the plugin providers (by the plugin's own id) switched off
+// in magpie: set by the providers magpie keeps, which know them. A
+// listing asks none of them their models (ChangQiu on Discord): Off means no request
+// goes to the provider, and a models hook asks its vendor, renewing the
+// sign-in first.
+var ListingOff func() []string
+
+// listingArgs is what a providers call is given: the proxies each list is
+// asked through, and the providers not to ask (ListingOff), which keep the
+// list they told last.
+func listingArgs() map[string]any {
+	args := map[string]any{"proxies": listingProxies()}
+	if ListingOff != nil {
+		if off := ListingOff(); len(off) > 0 {
+			args["off"] = off
+		}
+	}
+	return args
+}
 
 // listingProxies are the proxies each provider's model list is asked
 // through, by provider and account key ("" the provider's own): a
@@ -506,9 +826,7 @@ func UseCached(ps []Provider) {
 	}
 	provMu.Unlock()
 	// as asked with the plugins as they are now
-	listSeen.Lock()
-	listSeen.stamp, listSeen.set = listStamp(), ps != nil
-	listSeen.Unlock()
+	seeList(ps != nil)
 }
 
 // Listed is every provider the plugins last listed, an off plugin's among
@@ -531,6 +849,19 @@ func Listed() ([]Provider, bool) {
 
 // refreshing is Cached's refreshes in the background.
 var refreshing sync.WaitGroup
+
+// ListInBackground sets whether Cached, finding the plugins not asked
+// since this magpie started or since they changed, asks them in the
+// background: true until it is set. The app, serve, web, tray and the TUI
+// do; a command that does its work and ends (magpie version, magpie group
+// <id>) reads what was listed last and asks nothing. Its ask started a
+// second plugin host beside the running gateway's, which the command left
+// running as it exited, its call to a browser-backed plugin's models still
+// pending: that orphan opened the same Chrome profiles as the gateway's
+// host, and Chrome refused them (#7146). It gives what was set before.
+func ListInBackground(on bool) (was bool) { return !noBackgroundList.Swap(!on) }
+
+var noBackgroundList atomic.Bool
 
 // Refreshed waits for Cached's refreshes in the background to end, the
 // host left running: for tests that watch the providers' list on disk.
@@ -572,10 +903,15 @@ func Answered() bool {
 func Settle() {
 	provMu.Lock()
 	provSettling = true
+	// a listing waiting its turn (relistWait) is not waited for
+	if provWaiting && provCancel != nil {
+		provCancel()
+	}
 	provMu.Unlock()
 	defer func() {
 		provMu.Lock()
 		provSettling = false
+		provEnd, provStreak, provOwn = time.Time{}, 0, false
 		provMu.Unlock()
 	}()
 	refreshing.Wait()
@@ -596,6 +932,9 @@ func Settle() {
 	for _, h := range hs {
 		h.stop()
 	}
+	// nor a sync the library started when a host noted its tools, which
+	// writes agents' settings in the folder (#7611)
+	toolsNoting.Wait()
 	// nor is the restart, or a sign-in a host saved, told in the next test
 	Told()
 	// and the plugins go with the folder: the next test's, in a folder of
@@ -603,6 +942,9 @@ func Settle() {
 	// answered with these
 	UseCached(nil)
 	cancelCatalogSyncs()
+	// nor a Bun download, which writes in the test's folder
+	endBunFetches()
+	SetEfficiencyMode(false)
 }
 
 // Cached is the plugins' providers as last asked, without starting the
@@ -616,9 +958,7 @@ func Cached() []Provider {
 	good := provGood
 	provMu.Unlock()
 	if ps == nil {
-		if b, err := steady.ReadFile(providersPath()); err == nil {
-			_ = json.Unmarshal(b, &ps)
-		}
+		ps = savedProviders()
 	}
 	if len(l.Plugins) == 0 {
 		return nil
@@ -657,11 +997,12 @@ func Cached() []Provider {
 		// Whether one is already in flight is read and set under one lock,
 		// so two callers asking at once start one refresh, not two.
 		provMu.Lock()
-		start := !provBusy && !provGood && !provTried && !provSettling
+		start := !provBusy && !provGood && !provTried && !provSettling && !noBackgroundList.Load()
 		var ctx context.Context
 		if start {
 			ctx, provCancel = context.WithCancel(context.Background())
 			provBusy, provTried = true, true
+			provDone = make(chan struct{})
 			refreshing.Add(1)
 		}
 		epoch := provEpoch
@@ -673,14 +1014,88 @@ func Cached() []Provider {
 	return out
 }
 
+// savedProviders is plugin-providers.json, what the plugins last listed,
+// parsed once for each version of the file: while the host hasn't
+// listed them (just started, or it can't start, offline or a plugin that
+// fails), every Cached read and decoded the whole file again, a few
+// hundred KB for each look at a model of a plugin. What it gives is
+// shared: the caller must not change it.
+func savedProviders() []Provider {
+	ps, _ := filememo.Read("plugin-providers", providersPath(), func(b []byte) ([]Provider, error) {
+		var ps []Provider
+		_ = json.Unmarshal(b, &ps) // what decodes is kept, as it always was
+		return ps, nil
+	})
+	return ps
+}
+
 type storedAuth struct {
-	Type      string `json:"type"`
-	AccountID string `json:"accountId"`
-	Email     string `json:"email"`
-	Key       string `json:"key"`
+	Type string `json:"type"`
+	// Expires is when an OAuth sign-in's token ends, in epoch
+	// milliseconds, as the host reads it (a number, or a string of one)
+	Expires   json.RawMessage `json:"expires"`
+	AccountID string          `json:"accountId"`
+	Email     string          `json:"email"`
+	Key       string          `json:"key"`
 	Metadata  struct {
 		Email string `json:"email"`
 	} `json:"metadata"`
+}
+
+// RenewAt is when the sign-in kept under key, an account of p, comes due
+// to be renewed in the background, as host.js's renewAt reckons it: an
+// OAuth sign-in's expires less p.RenewLead. False when it never does: p
+// doesn't renew in the background, the sign-in isn't OAuth, has no
+// expiry or isn't kept.
+func RenewAt(p Provider, key string) (time.Time, bool) {
+	if !p.Renews {
+		return time.Time{}, false
+	}
+	a, ok := readAuth()[key]
+	if !ok || a.Type != "oauth" {
+		return time.Time{}, false
+	}
+	exp, ok := expiresOf(a.Expires)
+	if !ok {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(max(1, exp-p.RenewLead)), true
+}
+
+// expiresOf is a sign-in's expires as JavaScript's Number reads it, when
+// it is a time after the epoch.
+func expiresOf(raw json.RawMessage) (int64, bool) {
+	v := strings.TrimSpace(string(raw))
+	if s, err := strconv.Unquote(v); err == nil {
+		v = strings.TrimSpace(s)
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > math.MaxInt64/2 {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// KeptSignedIn is what came of KeepSignedIn: Due false, the sign-in
+// wasn't due (renewed meanwhile); Renewed, it is a new one; else Err is
+// why it couldn't be, Gone whether the vendor turned it away for good
+// (the host marks the account, as OnSignIn tells), and Waiting that a
+// renewal failed lately and isn't tried again yet.
+type KeptSignedIn struct {
+	Due     bool   `json:"due"`
+	Renewed bool   `json:"renewed"`
+	Waiting bool   `json:"waiting"`
+	Gone    bool   `json:"gone"`
+	Err     string `json:"error"`
+}
+
+// KeepSignedIn renews account's sign-in of provider if it is due, as a
+// request on it would, under the same once-at-a-time renewal and lock,
+// and waits for it.
+func KeepSignedIn(ctx context.Context, provider, account string) (KeptSignedIn, error) {
+	var k KeptSignedIn
+	err := Call(ctx, "keepSignedIn", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}, &k)
+	return k, err
 }
 
 // ProviderOf is the provider an account key is one of.
@@ -804,14 +1219,19 @@ func SignedIn(provider string) bool {
 
 // Prompt is a question a sign-in method asks before it starts.
 type Prompt struct {
-	Type        string `json:"type"` // text, select, password (text typed unseen, #1982)
-	Key         string `json:"key"`
-	Message     string `json:"message"`
-	Placeholder string `json:"placeholder,omitempty"`
+	Type    string `json:"type"` // text, select, password (text typed unseen, #1982)
+	Key     string `json:"key"`
+	Message string `json:"message"`
+	// Messages, an option's Labels and Hints are those words by the
+	// window's language, as Method.Labels
+	Messages    map[string]string `json:"messages,omitempty"`
+	Placeholder string            `json:"placeholder,omitempty"`
 	Options     []struct {
-		Label string `json:"label"`
-		Value string `json:"value"`
-		Hint  string `json:"hint,omitempty"`
+		Label  string            `json:"label"`
+		Value  string            `json:"value"`
+		Hint   string            `json:"hint,omitempty"`
+		Labels map[string]string `json:"labels,omitempty"`
+		Hints  map[string]string `json:"hints,omitempty"`
 	} `json:"options,omitempty"`
 }
 
@@ -861,10 +1281,21 @@ const NewAccount = "new"
 // Authorize begins an OAuth sign-in to account (a key, or NewAccount),
 // through the proxy ctx names (netproxy.With): the plugin's requests for
 // it, there and in Finish, go through that one (#1663).
+// A plugin that can't start one says why ({ type: "failed", error }), and
+// that is the error (plugins#658).
 func Authorize(ctx context.Context, provider string, method int, inputs map[string]string, account string) (Authorization, error) {
-	var a Authorization
-	err := Call(ctx, "authorize", map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account, "proxy": proxyOf(ctx)}, &a)
-	return a, err
+	var r struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+		Authorization
+	}
+	if err := Call(ctx, "authorize", map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account, "proxy": proxyOf(ctx)}, &r); err != nil {
+		return Authorization{}, err
+	}
+	if !r.OK {
+		return Authorization{}, failure(r.Error)
+	}
+	return r.Authorization, nil
 }
 
 // Saved is where a sign-in was kept: the provider (a plugin may sign in
@@ -920,6 +1351,56 @@ func APIKey(ctx context.Context, provider string, method int, inputs map[string]
 	return r.Saved, nil
 }
 
+// Imported is one account a plugin's import from a file gave: Status
+// "added", "updated" (the account was signed in already) or "failed",
+// with why; Provider and Account are where it is kept.
+type Imported struct {
+	Status   string `json:"status"`
+	User     string `json:"user"`
+	Error    string `json:"error"`
+	Provider string `json:"provider"`
+	Account  string `json:"account"`
+}
+
+// ImportFiles hands the texts of the files the user picked to provider's
+// import hook (auth.import) and keeps each account it took, through the
+// proxy ctx carries.
+func ImportFiles(ctx context.Context, provider string, texts []string) ([]Imported, error) {
+	var r struct {
+		Results []Imported `json:"results"`
+	}
+	if err := Call(ctx, "importFiles", map[string]any{"provider": provider, "texts": texts, "proxy": proxyOf(ctx)}, &r); err != nil {
+		return nil, err
+	}
+	return r.Results, nil
+}
+
+// CLI is a vendor CLI a plugin can install: its name, and how a person
+// installs it, told when the plugin's install fails ("" for none said).
+type CLI struct {
+	Name   string `json:"name"`
+	Manual string `json:"manual,omitempty"`
+}
+
+// CLIInstalled asks the plugin whether the CLI its Provider.CLI names is
+// on this machine.
+func CLIInstalled(ctx context.Context, provider string) (bool, error) {
+	var r struct {
+		Installed bool `json:"installed"`
+	}
+	if err := Call(ctx, "cliInstalled", map[string]any{"provider": provider}, &r); err != nil {
+		return false, err
+	}
+	return r.Installed, nil
+}
+
+// InstallCLI has the plugin install the CLI its Provider.CLI names,
+// through the proxy ctx carries; it returns once the plugin says it is
+// there, or why not.
+func InstallCLI(ctx context.Context, provider string) error {
+	return Call(ctx, "installCli", map[string]any{"provider": provider, "proxy": proxyOf(ctx)}, nil)
+}
+
 // SignOut forgets one account of the provider's, every one when account
 // is "".
 func SignOut(ctx context.Context, provider, account string) error {
@@ -973,30 +1454,66 @@ type Options struct {
 
 var (
 	optMu    sync.Mutex
-	optCache = map[string]Options{}
+	optCache = map[string]optEntry{}
 	optGen   int64
 )
+
+// optEntry is a loader's options, with the sign-in they were made from
+// (signInOf). Another magpie may save the account again (the window while
+// the gateway runs as a service): its host's "auth" event reaches only
+// its own magpie, so what was made from the old sign-in is made again
+// when the sign-in on disk reads otherwise (mayne_wong on X).
+type optEntry struct {
+	o    Options
+	from string
+}
+
+// signInOf is account's sign-in as plugin-auth.json has it, every one of
+// the provider's for account "" (its first, which may change).
+func signInOf(provider, account string) string {
+	raw := authRaw()
+	if account != "" {
+		return string(raw[account])
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		if ProviderOf(k) == provider {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte(0)
+		b.Write(raw[k])
+		b.WriteByte(0)
+	}
+	return b.String()
+}
 
 // LoaderOptions runs the provider's auth loader for account (once per
 // sign-in and host) and gives what it returned; account "" is the
 // provider's first.
 func LoaderOptions(ctx context.Context, provider, account string) (Options, error) {
 	ck := provider + "\x00" + account
+	from := signInOf(provider, account)
 	optMu.Lock()
 	if optGen != generation.Load() {
-		optCache, optGen = map[string]Options{}, generation.Load()
+		optCache, optGen = map[string]optEntry{}, generation.Load()
 	}
-	o, ok := optCache[ck]
+	e, ok := optCache[ck]
 	optMu.Unlock()
-	if ok {
-		return o, nil
+	if ok && e.from == from {
+		return e.o, nil
 	}
+	var o Options
 	if err := Call(ctx, "load", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}, &o); err != nil {
 		return Options{}, err
 	}
 	optMu.Lock()
 	if optGen == generation.Load() {
-		optCache[ck] = o
+		optCache[ck] = optEntry{o, from}
 	}
 	optMu.Unlock()
 	return o, nil
@@ -1005,7 +1522,7 @@ func LoaderOptions(ctx context.Context, provider, account string) (Options, erro
 func init() {
 	OnChange(func() {
 		optMu.Lock()
-		optCache = map[string]Options{}
+		optCache = map[string]optEntry{}
 		optMu.Unlock()
 	})
 }
@@ -1091,6 +1608,36 @@ type Usage struct {
 	SignIn  string        `json:"signIn"` // "expired", "kept", "renewed" or ""
 	Windows []UsageWindow `json:"windows"`
 	Resets  *UsageResets  `json:"resets"`
+	// Actions are the buttons the account's card shows, which the plugin
+	// runs on the user's click (AccountAction); none when it has no
+	// auth.action
+	Actions []UsageAction `json:"actions,omitempty"`
+}
+
+// UsageAction is a button a plugin's usage card shows: ID is what the
+// plugin is asked to run, Label what the button says, and Confirm, when
+// set, the question the user answers before it runs.
+type UsageAction struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Confirm string `json:"confirm,omitempty"`
+}
+
+// ActionResult is what came of a card action: Message is the plugin's
+// word on it, URL an https page to open in the browser after the click
+// (the vendor's own, for what magpie doesn't do).
+type ActionResult struct {
+	Message string `json:"message"`
+	URL     string `json:"url"`
+}
+
+// AccountAction runs the card action id for provider's account, as the
+// plugin's auth.action does it. Only an id the account's last usage
+// reading named runs; it is the user's click, never magpie's own.
+func AccountAction(ctx context.Context, provider, account, id string) (ActionResult, error) {
+	var r ActionResult
+	err := Call(ctx, "action", map[string]any{"provider": provider, "account": account, "id": id, "proxy": proxyOf(ctx)}, &r)
+	return r, err
 }
 
 // UsageResets are the rate-limit resets an account may spend.
@@ -1121,11 +1668,24 @@ type UsageWindow struct {
 	Models    []string `json:"models"`
 	NotModels []string `json:"notModels"`
 	Aside     bool     `json:"aside"`
+	// Pool is the group of models that share one allowance, and Family the
+	// model family a per-model window belongs to, as Antigravity's quota
+	// says them (QuotaWindow.Pool, QuotaWindow.Family)
+	Pool   string `json:"pool"`
+	Family string `json:"family"`
 	// RunsOutAt (RFC 3339) is when the soonest credits left in the window
 	// are lost, and RunsOut how many, when the vendor's credits expire
 	// apart from the window's reset (WorkBuddy's packages)
 	RunsOutAt string  `json:"runsOutAt"`
 	RunsOut   float64 `json:"runsOut"`
+	// Outlasts is how much of what is left, in Unit, outlasts the
+	// window's reset (provider.QuotaWindow.Outlasts)
+	Outlasts float64 `json:"outlasts"`
+	// Credits: used up, the window doesn't stop the account, which goes on
+	// past it on credits it holds and its vendor spends after the
+	// window's (a Kiro trial's). Sent with Aside, which a magpie that
+	// doesn't know it goes by (provider.QuotaWindow.Credits).
+	Credits bool `json:"credits"`
 	// Balance is how much is left in Unit, a prepaid wallet's reading,
 	// with no share to tell (#3950); nil when the plugin didn't say.
 	Balance *float64 `json:"balance"`
@@ -1152,9 +1712,54 @@ func AccountCheckin(ctx context.Context, provider, account string) (Checkin, err
 	return c, err
 }
 
+// OutsideCall is one call an account made outside magpie, as the plugin's
+// auth.calls said it: RID is the vendor's id of it, T its time (epoch ms),
+// In the input tokens with the cache apart, Cost its USD price as the
+// vendor gave it (nil when not said), Session the conversation it was in.
+// Own is a call the plugin made for magpie's gateway, listed only so magpie
+// knows the account's listing of it is counted here (plugins#1835).
+type OutsideCall struct {
+	RID        string   `json:"rid"`
+	T          int64    `json:"t"`
+	Model      string   `json:"model"`
+	In         int64    `json:"in"`
+	Out        int64    `json:"out"`
+	CacheRead  int64    `json:"cache_read"`
+	CacheWrite int64    `json:"cache_write"`
+	Cost       *float64 `json:"cost"`
+	Session    string   `json:"session"`
+	Own        bool     `json:"own"`
+}
+
+// AccountCalls asks the plugin for account's calls of provider made
+// outside magpie, from since on.
+func AccountCalls(ctx context.Context, provider, account string, since time.Time) ([]OutsideCall, error) {
+	var r struct {
+		Calls []OutsideCall `json:"calls"`
+	}
+	err := Call(ctx, "calls", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx), "since": since.UnixMilli()}, &r)
+	return r.Calls, err
+}
+
 // AccountUsage asks the plugin for account's usage of provider.
 func AccountUsage(ctx context.Context, provider, account string) (Usage, error) {
+	return accountUsage(ctx, provider, account, false)
+}
+
+// AccountUsagePrintOnly is AccountUsage with printOnly in the hook's
+// options: agy-cli reads with `agy -p /usage` alone then, never agy acp
+// or agy's TUI (plugins#1824). magpie asks so for the one reading of agy's
+// usage the user asks for; a plugin that doesn't know it reads as usual.
+func AccountUsagePrintOnly(ctx context.Context, provider, account string) (Usage, error) {
+	return accountUsage(ctx, provider, account, true)
+}
+
+func accountUsage(ctx context.Context, provider, account string, printOnly bool) (Usage, error) {
 	var u Usage
-	err := Call(ctx, "usage", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}, &u)
+	params := map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}
+	if printOnly {
+		params["printOnly"] = true
+	}
+	err := Call(ctx, "usage", params, &u)
 	return u, err
 }

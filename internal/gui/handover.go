@@ -141,9 +141,34 @@ func beginHandover(bundle, exe string, window bool, view string, quiet bool) boo
 
 // failed gives the handover up before it began, and quits.
 func (ho *handover) failed(err error) {
-	ho.fail(err)
+	if !ho.fail(err) {
+		ho.stay()
+		return
+	}
 	(<-ho.quit)()
 }
+
+// stay lets this magpie run on: the restart's new version couldn't be
+// started either, so quitting would leave nothing running. A later
+// restart is let through again.
+//
+// The caller's quit is waited for while the handover is still pending:
+// every restart that begins one leaves on a goroutine of its own (go
+// leave(app.Quit)), and when neither start runs the handover gives up
+// at once, so that leave can come after. Found with nothing pending, it
+// quit, with nothing started to come back (#4983's case, red on ubuntu
+// CI at 6d6798ba8).
+func (ho *handover) stay() {
+	select {
+	case <-ho.quit: // the caller's quit, not made
+	case <-time.After(stayWait):
+	}
+	pending.Store(nil)
+}
+
+// stayWait bounds how long stay waits for the caller's quit, which
+// comes right after its beginHandover.
+var stayWait = time.Minute
 
 // leave quits once a handover under way is done, else at once.
 func leave(quit func()) {
@@ -164,7 +189,10 @@ func (ho *handover) run() {
 	c, err := ho.offer.Accept(ctx)
 	cancel()
 	if err != nil {
-		ho.fail(err)
+		if !ho.fail(err) {
+			ho.stay()
+			return
+		}
 		quit()
 		return
 	}
@@ -196,12 +224,19 @@ func (ho *handover) run() {
 			cbLn.Close()
 		}
 		retakeInstance()
-		ho.fail(err)
+		if !ho.fail(err) {
+			ho.stay()
+			return
+		}
 		quit()
 		return
 	}
 	ho.offer.Withdraw()
 	handedOver.Store(true)
+	// and is gone by the end of its drain and a little after, whatever
+	// holds its quit up: the copy an update left lived on hidden for
+	// three hours in #4938, writing beside the new one
+	quitBy(gateway.HandedOffDrain() + quitGrace)
 	log.Printf("update: magpie %s (pid %d) serves the gateway now; this one finishes its requests and quits", c.Hello.Version, c.Hello.PID)
 	if onHandedOver != nil {
 		onHandedOver()
@@ -216,6 +251,31 @@ func (ho *handover) run() {
 	quit()
 }
 
+// quitGrace is how long past the gateway's drain a magpie that handed it
+// over has to quit (quitBy), for what its end flushes; exitNow is
+// os.Exit, which tests stand in for.
+var (
+	quitGrace = 3 * time.Minute
+	exitNow   = os.Exit
+)
+
+// quitDeadline is the deadline quitBy set, nil before a handover.
+var quitDeadline atomic.Pointer[time.Timer]
+
+// quitBy exits the process after d unless it has ended by then: a
+// magpie that handed the gateway over is hidden, serves nothing, and has
+// nothing left for anyone, and its quit waiting on something that never
+// comes left it running for hours (#4938).
+func quitBy(d time.Duration) {
+	t := time.AfterFunc(d, func() {
+		log.Printf("update: still running %s after handing the gateway over; exiting", d)
+		exitNow(0)
+	})
+	if old := quitDeadline.Swap(t); old != nil {
+		old.Stop()
+	}
+}
+
 // fallbackWait is how long a handover given up waits for the requests in
 // flight before restarting as before: the drain a handed-over gateway
 // gives them (gateway.handedOffDrain).
@@ -224,7 +284,7 @@ var fallbackWait = 15 * time.Minute
 // fail gives the handover up: once the requests in flight have finished
 // (the restart didn't wait for them), the new version opens once this one
 // has exited, as a restart did before.
-func (ho *handover) fail(err error) {
+func (ho *handover) fail(err error) bool {
 	log.Println("update: the gateway wasn't handed over, restarting as before once its requests have finished:", err)
 	if ho.offer != nil {
 		ho.offer.Close()
@@ -233,8 +293,13 @@ func (ho *handover) fail(err error) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if ferr := ho.fallback(); ferr != nil {
-		log.Println("update:", ferr)
+		// nothing will start the new version: this one stays up
+		log.Println("update: the new version couldn't be started, this one runs on:", ferr)
+		notRestarted(ferr)
+		return false
 	}
+	restartArranged.Store(true)
+	return true
 }
 
 // takeOver, in the new magpie, takes the gateway from the one that

@@ -9,13 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/claudecode"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
 )
@@ -29,7 +29,7 @@ type managedClaudeLogin struct {
 	work     string
 }
 
-var managedSetupToken = regexp.MustCompile(`sk-ant-oat[0-9A-Za-z_-]+`)
+var managedSetupToken = lazyre.New(`sk-ant-oat[0-9A-Za-z_-]+`)
 
 func startManagedClaude(ctx context.Context) (plugin.Authorization, error) {
 	binary, _ := claudecode.ManagedPath()

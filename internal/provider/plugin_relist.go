@@ -79,7 +79,8 @@ func KeepPluginsListed(ctx context.Context) {
 }
 
 // pluginListedIDs is the ids each plugin provider lists, by magpie's id for
-// it, those that fell back left out: their list wasn't read.
+// it, those that fell back left out: their list wasn't read. A model the
+// user lists as another id is there under that one, as a pick is.
 func pluginListedIDs(ps []plugin.Provider) map[string]map[string]bool {
 	out := map[string]map[string]bool{}
 	for _, p := range ps {
@@ -90,9 +91,24 @@ func pluginListedIDs(ps []plugin.Provider) map[string]map[string]bool {
 		for _, m := range p.Models {
 			ids[m.ID] = true
 		}
-		out[PluginID(p.ID)] = ids
+		// picks are of the ids the user lists them by (SetModelID)
+		out[PluginID(p.ID)] = modelIDsOf(PluginID(p.ID)).ids(ids)
 	}
 	return out
+}
+
+// The listing after a sign-out drops the picks of models gone with the
+// account too. A plugin whose keys list different models (a new-api
+// relay's plugin, one key with GPT, another with Gemini) kept the picks of
+// a key removed: the next list was short of them already, so Fetch models
+// and the hourly relist found nothing gone and took them for ones typed in
+// by hand, and agents were offered models no key served.
+func init() {
+	plugin.OnRelisted(func(before, now []plugin.Provider) {
+		for id, gone := range dropGonePluginPicks(before, now) {
+			log.Printf("%s: %v left its plugin's list, and its picks until it lists them again", id, gone)
+		}
+	})
 }
 
 // dropGonePluginPicks takes out of each plugin provider's picks the

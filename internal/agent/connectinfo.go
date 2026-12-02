@@ -100,7 +100,21 @@ func (a *Agent) FailoverSaid() string {
 	if a.FailingOver == nil || !a.FailingOver() {
 		return ""
 	}
-	return "not connected · goes through magpie only to fail over to your other ChatGPT accounts; tick Only switch Codex's sign-in under Providers › Codex (magpie accounts switch-only codex on), or switch them off, to stop it"
+	return "not connected · goes through magpie only to fail over to your other ChatGPT accounts; tick Only switch Codex's sign-in under Providers › ChatGPT (magpie accounts switch-only codex on), or switch them off, to stop it"
+}
+
+// ThroughSaid is, for an agent not connected on its own row that is on
+// magpie through another app's settings (ThroughApp), what the CLI and
+// the TUI say of it: the Agents page's line, and that it goes off only
+// with that app. "" otherwise.
+func (a *Agent) ThroughSaid() string {
+	if a.ThroughApp == nil || a.Wired() {
+		return ""
+	}
+	if app := a.ThroughApp(); app != "" {
+		return "on magpie through the " + app + " app, whose gateway it reads; it has no setting to stay off it, so it goes off only with " + app
+	}
+	return ""
 }
 
 // startsWith is, for an agent that reads magpie's models only as it
@@ -236,7 +250,7 @@ func (a *Agent) changedAt(files []string, reads func() string) time.Time {
 	sum := sha256.Sum256([]byte(reads()))
 	digest := hex.EncodeToString(sum[:8])
 	key := a.ID + ".started"
-	was, at, ok := strings.Cut(stashLoad()[key], " ")
+	was, at, ok := strings.Cut(stashShared()[key], " ")
 	n, err := strconv.ParseInt(at, 10, 64)
 	if ok && err == nil && was == digest {
 		return time.Unix(0, n)
@@ -311,7 +325,7 @@ func (a *Agent) StaleCopies() []StaleCopy {
 	var out []StaleCopy
 	apps := map[string]int{}
 	for _, pat := range pats {
-		for _, p := range running(pat) {
+		for _, p := range runningLately(pat) {
 			if strings.Contains(p.cmd, others) && !strings.Contains(p.cmd, dir+"/") {
 				continue
 			}

@@ -22,6 +22,14 @@ import (
 	"time"
 )
 
+// blocked is whether the copy at p is one takeEdits couldn't scan. With
+// none, which is nearly always, p isn't followed: a sync asked for each
+// skill in each agent, and following every one was seconds of a click on
+// Windows (zysicyj on X).
+func (l *Library) blocked(p string) bool {
+	return len(l.blockedSkills) > 0 && l.blockedSkills[realDir(p)]
+}
+
 // takeEdits takes into the library the newest edit made in an agent's copy
 // of each of its skills, before the sync gives the library's to the agents.
 func (l *Library) takeEdits(targets []*Target, res *Result) {
@@ -44,10 +52,15 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 		var edits []edit
 		seen := map[string]bool{}
 		for _, t := range targets {
-			if t.Skills == "" || t.Desktop != nil || t.Unreached != nil || !s.gives(t.Agent.ID) {
+			if t.Skills == "" || t.indexed() || t.Unreached != nil || !s.gives(t.Agent.ID) {
 				continue
 			}
 			p := filepath.Join(t.Skills, s.Name)
+			// an agent in WSL linked to magpie's copy there: an edit made
+			// through the link is in that copy (wsl_skills.go)
+			if t.Store != "" && ours(p, s.Name) && linked(p) {
+				p = filepath.Join(t.Store, s.Name)
+			}
 			if !ours(p, s.Name) || linked(p) || seen[realDir(p)] {
 				continue
 			}
@@ -72,6 +85,52 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 				continue
 			}
 			edits = append(edits, edit{t.Agent.ID, p, at})
+		}
+		// a copy outside an agent's own folder: an edit made there is the
+		// library's to take as one in an agent's copy is
+		// (a project's that can't be read is said by its sync, as one)
+		other := func(agent, p string) {
+			if seen[realDir(p)] || !ours(p, s.Name) || linked(p) {
+				return
+			}
+			seen[realDir(p)] = true
+			made, ok := copiedAt(p)
+			if !ok {
+				return
+			}
+			at, err := changedAt(p)
+			switch {
+			case err != nil:
+				if agent != "project" {
+					failed(agent, s.Name, p, err)
+				}
+			case !at.After(made):
+				if l.untouched == nil {
+					l.untouched = map[string]bool{}
+				}
+				l.untouched[p] = true
+			case !sameTree(p, lib):
+				edits = append(edits, edit{agent, p, at})
+			}
+		}
+		// the shared copy (#4958), in ~/.agents/skills where no link could
+		// be made (Windows without the right to), before syncShared sets
+		// the stale copy aside. An agent whose own folder that is has had
+		// its copy read above.
+		if !seen[realDir(sharedSkillsDir())] {
+			other("agents", filepath.Join(sharedSkillsDir(), s.Name))
+		}
+		// a project's copies: of a project that takes copies, and those
+		// of an agent that skips a junction (#6610), where a link was
+		// edited in place in the library's own folder
+		for _, p := range l.Projects {
+			for _, f := range append([]*Project{p}, p.Trees...) {
+				for _, e := range f.Placed {
+					if filepath.Base(filepath.FromSlash(e)) == s.Name {
+						other("project", filepath.Join(f.Dir, filepath.FromSlash(e)))
+					}
+				}
+			}
 		}
 		if len(edits) == 0 {
 			continue

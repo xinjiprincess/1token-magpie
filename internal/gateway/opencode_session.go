@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -18,7 +17,7 @@ import (
 // client's own x-opencode-session when it sent one, else the session the
 // client names (X-Magpie-Session, Codex's session_id, Claude Code's
 // session, Pi's affinity: sessionOf), else the body's prompt_cache_key
-// (Codex's thread), else the conversation's first user message
+// (Codex's thread), else how the conversation opens
 // (conversationID). OpenCode itself sends one session id for every turn of
 // a session (packages/core/src/session/affinity.ts), and Zen and Go route
 // a session to the backend that has its prompt cached: every turn of one
@@ -32,7 +31,7 @@ func openCodeSeed(in http.Header, body []byte) string {
 	if v := sessionOf(in); v != "" {
 		return v
 	}
-	if k := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); k != "" {
+	if k := strings.TrimSpace(topGet(body, "prompt_cache_key").String()); k != "" {
 		return "prompt_cache_key\x00" + k
 	}
 	return conversationID(in, body)

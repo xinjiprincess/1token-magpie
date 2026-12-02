@@ -25,6 +25,10 @@ type KeyAccount struct {
 	Name string `json:"name,omitempty"`
 	Key  string `json:"key"`
 	Off  bool   `json:"off,omitempty"`
+	// OffUntil is when a key turned off for a while is used again by
+	// itself, RFC 3339 (key_off_until.go); "" for one off until turned on
+	// again. A string, as an account's is: one that doesn't read is due.
+	OffUntil string `json:"offUntil,omitempty"`
 	// Protocol, when set, is the only one the key works with: some relays
 	// give out one key for Anthropic and another for OpenAI. Empty is any.
 	Protocol Protocol `json:"protocol,omitempty"`
@@ -46,6 +50,9 @@ type KeyInfo struct {
 	Masked string `json:"masked"`
 	Active bool   `json:"active"` // the first, where requests go
 	On     bool   `json:"on"`     // in use: the first, or next in line
+	// OffUntil is when a key stopped for a while is used again by itself;
+	// nil while it is on, or off until turned on again
+	OffUntil *time.Time `json:"offUntil,omitempty"`
 
 	Protocol Protocol `json:"protocol,omitempty"` // the only one it works with
 	Weight   int      `json:"weight,omitempty"`   // its share when routing is Weighted
@@ -54,6 +61,52 @@ type KeyInfo struct {
 	// Rest is why the gateway passes it over now, after a failure, and
 	// until when; nil while it takes requests.
 	Rest *KeyRest `json:"rest,omitempty"`
+	// Rests are its models' own rests and notices (key/model), soonest
+	// back first: where a refusal rests the model alone (OpenCode Go's
+	// paid models with its windows used up), the key still serves the
+	// others, so the row says which are out without dimming the key
+	// (xzhih on X, #7773).
+	Rests []KeyRest `json:"rests,omitempty"`
+	// Spend is the spend cap set on it and what it has spent in its
+	// period; nil with none.
+	Spend *KeySpend `json:"spend,omitempty"`
+	// UsageCap: its own usage windows are read, so it can be capped at a
+	// share of them; CapHeld is how the cap holds it now (key_allowance.go,
+	// account_caps.go), nil while it takes requests
+	UsageCap bool         `json:"usageCap,omitempty"`
+	CapHeld  *KeyCapState `json:"capHeld,omitempty"`
+	// Balance is the balance the user typed for it and what is left of
+	// it by magpie's count (key_balance_own.go); nil with none.
+	Balance *BalanceEstimate `json:"balance,omitempty"`
+	// BalanceAuth is the balance query of its own account, where it isn't
+	// the provider's (key_balance_auth.go); nil with none.
+	BalanceAuth *KeyBalanceAuthInfo `json:"balanceAuth,omitempty"`
+	// AccessKey is the access key of its own account its plan is read
+	// with, where it isn't the provider's (key_access_key.go); nil with
+	// none.
+	AccessKey *KeyAccessKeyInfo `json:"accessKey,omitempty"`
+}
+
+// KeySpend is a key's spend cap as its row tells it: the cap, what magpie
+// counted spent in its period, when that renews (none for a cap in all),
+// and whether routing holds the key at it now.
+type KeySpend struct {
+	SpendCap
+	Spent float64    `json:"spent"`
+	Reset *time.Time `json:"reset,omitempty"`
+	Held  bool       `json:"held,omitempty"`
+}
+
+// KeyCapState is a key held at its usage cap: the share used of the fullest
+// window at its cap, that cap and when the last such window renews (zero
+// when one doesn't say). Free are the models on its list the cap holds
+// none of (KeyCapLeaves): OpenCode Go's free models, which no window
+// counts, still go to the key (xzhih on X, #7773).
+type KeyCapState struct {
+	Used float64   `json:"used"`
+	Cap  int       `json:"cap"`
+	Back time.Time `json:"back,omitzero"`
+	Free []string  `json:"free,omitempty"`
 }
 
 // KeyRest is a key's rest as the gateway keeps it: failQuota, failRate…,
@@ -66,6 +119,22 @@ type KeyRest struct {
 	// Probed: the gateway asks it again in the background, and lifts the
 	// rest as soon as it answers (gateway/rest_probe.go)
 	Probed bool `json:"probed,omitempty"`
+	// By: what set how long (gateway.Rest.By): "resets" or "retry-after"
+	// when the vendor named the time
+	By string `json:"by,omitempty"`
+	// Model: the one model resting, the account still answering its
+	// others; "" for the whole account or key
+	Model string `json:"model,omitempty"`
+	// Error: what the vendor said
+	Error string `json:"error,omitempty"`
+	// Rate: the vendor called it a rate limit and named when it lifts
+	// (gateway.Rest.Rate): the page says rate limited, not quota used up
+	Rate bool `json:"rate,omitempty"`
+	// Notice: it rests no more, but the vendor's limit is still shown
+	// (gateway.LimitNotice): Until is when the vendor said it lifts, zero
+	// when it named no time, and At when it was refused
+	Notice bool      `json:"notice,omitempty"`
+	At     time.Time `json:"at,omitzero"`
 }
 
 // RestKey is what the gateway rests the key k of a provider by: the
@@ -112,10 +181,10 @@ func KeyID(key string) string { return keyID(key) }
 func (p Provider) KeyList() []KeyInfo {
 	var out []KeyInfo
 	if p.Key != "" {
-		out = append(out, KeyInfo{ID: keyID(p.Key), Name: p.KeyName, Masked: Mask(p.Key), Active: true, On: true, Protocol: p.KeyProtocol, Weight: p.KeyWeight, Plan: p.KeyPlan})
+		out = append(out, KeyInfo{ID: keyID(p.Key), Name: p.KeyName, Masked: Mask(p.Key), Active: true, On: true, Protocol: p.KeyProtocol, Weight: p.KeyWeight, Plan: p.KeyPlan, BalanceAuth: p.keyBalanceAuthInfo(p.Key), AccessKey: p.keyAccessKeyInfo(p.Key)})
 	}
 	for _, k := range p.Keys {
-		out = append(out, KeyInfo{ID: keyID(k.Key), Name: k.Name, Masked: Mask(k.Key), On: !k.Off, Protocol: k.Protocol, Weight: k.Weight, Plan: k.Plan})
+		out = append(out, KeyInfo{ID: keyID(k.Key), Name: k.Name, Masked: Mask(k.Key), On: !k.Off, OffUntil: keyOffUntil(k), Protocol: k.Protocol, Weight: k.Weight, Plan: k.Plan, BalanceAuth: p.keyBalanceAuthInfo(k.Key), AccessKey: p.keyAccessKeyInfo(k.Key)})
 	}
 	return out
 }
@@ -227,6 +296,36 @@ func SplitKeys(text string) []string {
 	return out
 }
 
+// AllKeys is every key a provider holds, on or off, in the order its
+// list shows them, each once: what Copy all keys and `magpie provider
+// keys <id>` give, one a line, for another magpie's Paste several or
+// `magpie provider keys <id> add` to take (@emilochen on X: one
+// provider's keys from this computer to a magpie in the cloud). Only
+// the keys go: their names, protocols and plans are this magpie's.
+// A signed-in account has none to give.
+func AllKeys(id string) ([]string, error) {
+	p, err := Find(id)
+	if err != nil {
+		return nil, err
+	}
+	if p.Account != nil {
+		return nil, errors.New("a signed-in account has no keys")
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		if k = strings.TrimSpace(k); k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	add(p.Key)
+	for _, k := range p.Keys {
+		add(k.Key)
+	}
+	return out, nil
+}
+
 // AddKeys saves several keys at once, on, after the ones the provider has,
 // with the protocol given: those it has already are passed over. added is
 // how many were new, had how many it had.
@@ -315,7 +414,7 @@ func (p *Provider) setFirst(k KeyAccount) {
 
 func keyProtocolOK(proto Protocol) error {
 	switch proto {
-	case "", Chat, Responses, Anthropic:
+	case "", Chat, Responses, Anthropic, Gemini:
 		return nil
 	}
 	return fmt.Errorf("unknown protocol %q", proto)
@@ -429,6 +528,11 @@ func (p Provider) WithKey(k KeyAccount) Provider {
 				}
 			}
 		}
+		// a custom provider's Gemini API, kept for a key made for it only
+		// (a relay's key per protocol, corddis_114 on Discord)
+		if k.Protocol != Gemini {
+			p.Gemini = ""
+		}
 	}
 	return p
 }
@@ -500,8 +604,14 @@ func promote(p *Provider) (old KeyAccount, ok bool) {
 	return KeyAccount{}, false
 }
 
-// SetKeyOn turns a key on or off. The last key that's on stays on.
-func SetKeyOn(id, keyRef string, on bool) error {
+// SetKeyOn turns a key on or off. The last key that's on stays on. Either
+// way a time it was off until is gone: on is on, off is off until turned
+// on again (SetKeyOffFor).
+func SetKeyOn(id, keyRef string, on bool) error { return setKeyOn(id, keyRef, on, "") }
+
+// setKeyOn is SetKeyOn, the key turned off until the time until (RFC 3339)
+// when there is one.
+func setKeyOn(id, keyRef string, on bool, until string) error {
 	p, err := Find(id)
 	if err != nil {
 		return err
@@ -513,12 +623,16 @@ func SetKeyOn(id, keyRef string, on bool) error {
 	switch {
 	case i >= 0:
 		p.Keys[i].Off = !on
+		p.Keys[i].OffUntil = ""
+		if !on {
+			p.Keys[i].OffUntil = until
+		}
 	case !on:
 		old, ok := promote(p)
 		if !ok {
 			return errors.New("that's the only key in use; turn another on first")
 		}
-		old.Off = true
+		old.Off, old.OffUntil = true, until
 		p.Keys = append([]KeyAccount{old}, p.Keys...)
 	default:
 		return nil
@@ -633,8 +747,24 @@ func ReplaceKey(id, keyRef, key string) (was, now string, err error) {
 		p.Keys[i].Key = key
 	}
 	moveKeyed(p.AccountModels, keyRef, now)
+	moveKeyed(p.AccountModelsAll, keyRef, now)
+	moveKeyed(p.AccountModelsSeen, keyRef, now)
 	moveKeyed(p.AccountProxies, keyRef, now)
 	moveKeyed(p.AccountConcurrency, keyRef, now)
+	moveKeyed(p.KeySpendCaps, keyRef, now)
+	moveKeyed(p.AccountCaps, keyRef, now)
+	moveKeyed(p.AccountWindowCaps, keyRef, now)
+	moveKeyed(p.AccountWindowAmounts, keyRef, now)
+	moveKeyed(p.KeyOwnBalances, keyRef, now)
+	moveKeyed(p.KeyPriceRates, keyRef, now)
+	moveKeyed(p.KeyRateFactors, keyRef, now)
+	moveKeyed(p.KeyBalanceAuth, keyRef, now)
+	moveKeyed(p.KeyAccessKeys, keyRef, now)
+	for agent, ref := range p.AgentAccounts {
+		if strings.EqualFold(ref, keyRef) {
+			p.AgentAccounts[agent] = now // the agent set to the key keeps it
+		}
+	}
 	return keyRef, now, Save(*p)
 }
 

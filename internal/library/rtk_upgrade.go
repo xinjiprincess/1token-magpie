@@ -14,13 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/source"
 	"github.com/yetone/magpie/internal/steady"
@@ -302,7 +302,10 @@ func latestRTK() (string, error) {
 	var r struct {
 		Tag string `json:"tag_name"`
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("couldn't read GitHub's answer: %w", err)
+	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return "", err
 	}
@@ -340,6 +343,11 @@ func rtkUpgrader(bin string) []string {
 	dir := filepath.Dir(bin)
 	wingetUp := []string{"winget", "upgrade", "--id", "rtk-ai.rtk", "--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"}
 	switch {
+	// Scoop's: its shim is an exe of its own, not a link, so EvalSymlinks
+	// leaves it in place, and replacing it with rtk's release would leave
+	// Scoop's package behind (#6763). The user updates it with Scoop
+	case rtkOnWindows && (rtkManagedWindows(bin) || rtkManagedWindows(real)):
+		return nil
 	case strings.Contains(slash, "/Cellar/rtk/") || strings.Contains(slash, "/.linuxbrew/"):
 		if have("brew") {
 			return []string{"brew", "upgrade", "rtk"}
@@ -347,6 +355,18 @@ func rtkUpgrader(bin string) []string {
 	// winget's own folders: its package, or the link it puts in
 	// WinGet\Links to one installed with --location (#1527)
 	case rtkOnWindows && (strings.Contains(strings.ToLower(slash), "/winget/") || strings.Contains(strings.ToLower(filepath.ToSlash(bin)), "/winget/")):
+		// winget says it has no rtk-ai.rtk installed (0x8A150014, netube99 on
+		// X): the exe was put in its folder, or left there, by something
+		// else, and winget upgrade would fail. rtk's own release is put over
+		// it instead, over the file a WinGet\Links link points to.
+		// A link in WinGet\Links to an exe outside winget's folders was made
+		// by winget (--location, #1527); only the exe inside them is asked.
+		if have("winget") && strings.Contains(strings.ToLower(slash), "/winget/") && wingetDisowns(bin, real) {
+			if rtkArch == "amd64" {
+				return []string{rtkWindowsRelease, real}
+			}
+			return nil
+		}
 		if have("winget") {
 			return wingetUp
 		}
@@ -387,6 +407,26 @@ func rtkUpgrader(bin string) []string {
 		return []string{rtkWindowsRelease, bin}
 	}
 	return nil
+}
+
+// rtkManagedWindows says whether the rtk.exe at bin is Scoop's: a shim with
+// its .shim beside it, or the exe in Scoop's apps\rtk package folder with
+// the scoop-install.json Scoop writes there (install.json before Scoop
+// renamed it, lib/manifest.ps1). A marker that can't be read counts as
+// Scoop's, so the file is left alone.
+func rtkManagedWindows(bin string) bool {
+	if _, err := os.Lstat(strings.TrimSuffix(bin, filepath.Ext(bin)) + ".shim"); !os.IsNotExist(err) {
+		return true
+	}
+	if !strings.Contains(strings.ToLower(filepath.ToSlash(bin)), "/apps/rtk/") {
+		return false
+	}
+	for _, name := range []string{"scoop-install.json", "install.json"} {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(bin), name)); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
 }
 
 // rtkCargoCmd is how cargo upgrades rtk, as a terminal would run it.
@@ -689,6 +729,12 @@ func askWingetOwns(bin, real string) (yes, known bool) {
 			if inFolder(real, l) || inFolder(bin, l) {
 				return true, true
 			}
+			// real has its links followed, so the record's folder is too:
+			// a folder reached through a link or junction (macOS's /var is
+			// /private/var) is the same folder
+			if lr, err := filepath.EvalSymlinks(l); err == nil && lr != l && inFolder(real, lr) {
+				return true, true
+			}
 		}
 		return false, true
 	}
@@ -741,7 +787,8 @@ func UpgradeRTK() (*RTKView, error) {
 		}
 		return nil, fmt.Errorf("magpie can't tell how the rtk at %s was installed — update it the way you installed it", bin)
 	}
-	before := rtkVersion()
+	before := ""
+	installed := ""
 	none := false
 	if c[0] == rtkWindowsRelease {
 		// no package manager and no installer to run: magpie downloads
@@ -750,10 +797,12 @@ func UpgradeRTK() (*RTKView, error) {
 		if version == "" {
 			return nil, fmt.Errorf("magpie can't tell which RTK release to install for %s — check the network and try again", bin)
 		}
-		if err := installRTKWindowsRelease(version, bin); err != nil {
+		if err := installRTKWindowsRelease(version, c[1]); err != nil {
 			return nil, err
 		}
+		installed = version
 	} else {
+		before = rtkVersion()
 		var env []string
 		if c[0] == "sh" {
 			env = []string{"RTK_INSTALL_DIR=" + c[3]}
@@ -779,7 +828,7 @@ func UpgradeRTK() (*RTKView, error) {
 			}
 		}
 	}
-	v := ReadRTK()
+	v := readRTK(installed)
 	// an upgrade through a package manager leaves it with the newest it
 	// has; the release path above has no package manager to record for
 	rtkChannelHas(c, v.Version)
@@ -1027,10 +1076,10 @@ func brewError(out string) string {
 }
 
 var (
-	ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	ansiSeq = lazyre.New(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 	// a line that is only a spinner frame or a progress bar (winget's
 	// ██████▒▒▒ 1.20 MB / 3.40 MB, Homebrew's ###, curl's %)
-	progressLine = regexp.MustCompile(`^(?:[-\\|/]|[█▓▒░#=>.\s]*\d*(?:\.\d+)?\s*(?:[KMG]i?B\s*/\s*\d+(?:\.\d+)?\s*[KMG]i?B|%)?)$`)
+	progressLine = lazyre.New(`^(?:[-\\|/]|[█▓▒░#=>.\s]*\d*(?:\.\d+)?\s*(?:[KMG]i?B\s*/\s*\d+(?:\.\d+)?\s*[KMG]i?B|%)?)$`)
 )
 
 // installerSaid is the last lines an installer printed that say something:

@@ -1,8 +1,8 @@
 # 1token_magpie
 
 This is the native **1token** fork of [Magpie](https://github.com/yetone/magpie),
-based on Magpie `v0.1.2438` at commit
-`80af3b86a449c53bd0d26b08ac4d0a4cac191948`.
+based on Magpie `v0.1.5445` at commit
+`92f73f2e2980d2816d713737b5a3d7b6e2cbd306`.
 
 The desktop app keeps Magpie's gateway and agent integration, but its own
 account flow is a native Go implementation. It no longer depends on a Bun
@@ -67,8 +67,12 @@ Cross-compiling only needs Go:
 
 ```sh
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
-  -tags production,comlauncher -trimpath -buildvcs=false \
-  -ldflags="-s -w -H windowsgui -X main.version=0.1.2438+1token.20261109" \
+  -trimpath -buildvcs=false -ldflags="-s -w" \
+  -o internal/update/launcher-amd64.com ./internal/update/launcher
+
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+  -tags production,comlauncher,grpcnotrace -trimpath -buildvcs=false \
+  -ldflags="-s -w -H windowsgui -X main.version=0.1.5445+1token.20261203" \
   -o dist/magpie-windows-amd64.exe .
 ```
 

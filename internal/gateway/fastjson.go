@@ -95,6 +95,16 @@ var heldBodies struct {
 	list atomic.Pointer[[][]byte]
 	// facts: a held body's bodyFacts, by the body's first byte (factsOf)
 	facts map[*byte]heldFacts
+	// long: what longBody found of a held body, by its first byte
+	long map[*byte]heldLong
+}
+
+// heldLong is what longBody found of a held body: valid or not, and its
+// top level's members.
+type heldLong struct {
+	n       int
+	valid   bool
+	members []memberSpan
 }
 
 // heldBodiesMost bounds heldBodies: a body past it is decoded with copies, as
@@ -144,6 +154,7 @@ func holdBody(ctx context.Context, body []byte) {
 			return
 		}
 		delete(heldBodies.facts, unsafe.SliceData(body))
+		delete(heldBodies.long, unsafe.SliceData(body))
 		next := slices.Delete(slices.Clone(cur), i, i+1)
 		heldBodies.list.Store(&next)
 	})
@@ -833,7 +844,10 @@ var topSplit atomic.Pointer[func(data []byte)]
 // at its top level again by each of the dozen decodes it went through,
 // each a walk over every byte of the conversation.
 func longBody(data []byte) (valid bool, members []memberSpan) {
-	s := validSum{len(data), maphash.Bytes(validSeed, data)}
+	if e, held := heldLongOf(data); held {
+		return e.valid, e.members
+	}
+	s := validSum{len(data), validHash(data)}
 	validMemo.Lock()
 	i := slices.IndexFunc(validMemo.sums[:], func(e validEntry) bool { return e.validSum == s })
 	if i >= 0 && validMemo.sums[i].members != nil {
@@ -842,7 +856,7 @@ func longBody(data []byte) (valid bool, members []memberSpan) {
 		return true, members
 	}
 	validMemo.Unlock()
-	if i < 0 {
+	if i < 0 && !heldMember(data) {
 		if f := validScanned.Load(); f != nil {
 			(*f)(data)
 		}
@@ -874,6 +888,102 @@ func longBody(data []byte) (valid bool, members []memberSpan) {
 
 var validSeed = maphash.MakeSeed()
 
+// validHash is data's sum in validMemo.
+func validHash(data []byte) uint64 {
+	if f := validHashed.Load(); f != nil {
+		(*f)(data)
+	}
+	return maphash.Bytes(validSeed, data)
+}
+
+// validHashed, when set (tests), is told of each body validHash sums.
+var validHashed atomic.Pointer[func(data []byte)]
+
+// heldLongOf is what longBody finds of data when data is a body being
+// served (holdBody), whole, and whether it is one. A held body is not
+// written while held, so it is known again by where it is, not by a hash
+// of all its bytes: each of the dozen decodes a request went through
+// summed its whole body, a twentieth of the gateway's CPU on long Codex
+// requests (#4371). What is found is kept until the body is released.
+func heldLongOf(data []byte) (heldLong, bool) {
+	key := unsafe.SliceData(data)
+	heldBodies.Lock()
+	e, ok := heldBodies.long[key]
+	heldBodies.Unlock()
+	if ok && e.n == len(data) {
+		return e, true
+	}
+	l := heldBodies.list.Load()
+	if l == nil || !slices.ContainsFunc(*l, func(b []byte) bool { return unsafe.SliceData(b) == key && len(b) == len(data) }) {
+		return heldLong{}, false
+	}
+	e = heldLong{n: len(data)}
+	if f := validScanned.Load(); f != nil {
+		(*f)(data)
+	}
+	if e.valid = jsonCheck(data); e.valid {
+		if raw := trimJSON(data); raw[0] == '{' {
+			if f := topSplit.Load(); f != nil {
+				(*f)(data)
+			}
+			e.members = []memberSpan{}
+			eachMemberAt(raw, func(k0, k1, v0, v1 int) bool {
+				e.members = append(e.members, memberSpan{k0, k1, v0, v1})
+				return true
+			})
+		}
+	}
+	heldBodies.Lock()
+	defer heldBodies.Unlock()
+	// only while body is held: one released may be freed, and its memory
+	// given to another body that would read as this one (factsOf)
+	if l := heldBodies.list.Load(); l != nil && slices.ContainsFunc(*l, func(b []byte) bool { return unsafe.SliceData(b) == key && len(b) == len(data) }) {
+		if heldBodies.long == nil {
+			heldBodies.long = map[*byte]heldLong{}
+		}
+		heldBodies.long[key] = e
+	}
+	return e, true
+}
+
+// heldMember is whether data is the whole value of a top-level member of a
+// body being served that heldLongOf found valid: a part of a valid value
+// split at its members is valid itself, so it is not checked byte by byte
+// again. A request's conversation (a Responses request's input, a chat's
+// messages) is decoded alone by each of its readers, and the first decode
+// of each, as a value of its own, checked all of it again: two readers at
+// once (the prompt's, the folder's) each did, before the hash memo knew
+// it. A 516 MB Codex turn of generated images was checked three times over
+// before routing, past the 30s magpie gives its own work there under
+// -race on a loaded CI machine (#5281).
+func heldMember(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	p := uintptr(unsafe.Pointer(unsafe.SliceData(data)))
+	l := heldBodies.list.Load()
+	if l == nil {
+		return false
+	}
+	heldBodies.Lock()
+	defer heldBodies.Unlock()
+	for _, b := range *l {
+		e, ok := heldBodies.long[unsafe.SliceData(b)]
+		if !ok || !e.valid || e.n != len(b) || len(e.members) == 0 {
+			continue
+		}
+		raw := trimJSON(b)
+		start := uintptr(unsafe.Pointer(unsafe.SliceData(raw)))
+		if p < start || p+uintptr(len(data)) > start+uintptr(len(raw)) {
+			continue
+		}
+		off := int(p - start)
+		i, found := slices.BinarySearchFunc(e.members, off, func(m memberSpan, off int) int { return m.v0 - off })
+		return found && e.members[i].v1-e.members[i].v0 == len(data)
+	}
+	return false
+}
+
 // validScanned, when set (tests), is told of each body of validMemoMin or
 // more that jsonValid checks byte by byte.
 var validScanned atomic.Pointer[func(data []byte)]
@@ -885,7 +995,13 @@ func jsonValid(data []byte) bool {
 	if len(data) < validMemoMin {
 		return jsonCheck(data)
 	}
-	s := validSum{len(data), maphash.Bytes(validSeed, data)}
+	if e, held := heldLongOf(data); held {
+		return e.valid
+	}
+	if heldMember(data) {
+		return true
+	}
+	s := validSum{len(data), validHash(data)}
 	validMemo.Lock()
 	known := slices.ContainsFunc(validMemo.sums[:], func(e validEntry) bool { return e.validSum == s })
 	validMemo.Unlock()
@@ -1127,6 +1243,47 @@ func topMember(body []byte, key string) (val []byte, found, ok bool) {
 	return val, found, true
 }
 
+// topGet is gjson.GetBytes(body, key) for key a plain top-level name (no
+// path syntax): the first member of that name, its Index into body. A long
+// body's members are found once (longBody) and kept, where gjson walked
+// the whole conversation again for each of the dozen fields a request is
+// asked of on its way (model, thinking, temperature, tools…), and every
+// byte of it for a field it doesn't have. A short body, or one that isn't
+// a valid object, is gjson's.
+func topGet(body []byte, key string) gjson.Result {
+	at, v, long := topRaw(body, key)
+	if !long {
+		return gjson.GetBytes(body, key)
+	}
+	if v == nil {
+		return gjson.Result{}
+	}
+	r := gjson.Parse(string(v))
+	r.Index = at
+	return r
+}
+
+// topRaw is topGet's value as body's own bytes, nothing copied, and where
+// it starts; long is false when body is short or not a valid object, and
+// so not looked into.
+func topRaw(body []byte, key string) (at int, val []byte, long bool) {
+	if len(body) < validMemoMin {
+		return 0, nil, false
+	}
+	valid, members := longBody(body)
+	if !valid || members == nil {
+		return 0, nil, false
+	}
+	lead := skipJSONSpace(body, 0)
+	raw := body[lead:]
+	for _, m := range members {
+		if keyIs(raw[m.k0:m.k1], key) {
+			return lead + m.v0, raw[m.v0:m.v1:m.v1], true
+		}
+	}
+	return 0, nil, true
+}
+
 // withoutTopMember is body without its top-level members named key (every
 // one, as a body may name a key twice), every other byte as it came, the
 // comma and spaces of a member taken out going with it. A body that isn't a
@@ -1294,6 +1451,85 @@ func memberOrNil(it []byte, key string) []byte {
 	}
 	v, _ := memberOf(it, key)
 	return v
+}
+
+// gjsonList is the items of the list a gjson reader of body finds at its
+// top-level member key, read in place: the first member of that name, as
+// gjson takes it. ok is false where such a reader isn't told apart from
+// gjson's by these helpers alone: body not a valid JSON object, the name
+// given twice (a decode takes the last, gjson the first), or a value that
+// isn't a list or null, which gjson's Array reads as a list of itself. A
+// caller then asks gjson itself.
+func gjsonList(body []byte, key string, f func(item []byte) bool) (ok bool) {
+	var members []memberSpan
+	if len(body) >= validMemoMin {
+		var valid bool
+		if valid, members = longBody(body); !valid {
+			return false
+		}
+	} else if !jsonCheck(body) {
+		return false
+	}
+	raw := trimJSON(body)
+	if raw[0] != '{' {
+		return false
+	}
+	var val []byte
+	n := 0
+	eachMemberIn(raw, members, func(k, v []byte) bool {
+		if keyIs(k, key) {
+			val, n = v, n+1
+		}
+		return n < 2
+	})
+	switch {
+	case n == 0 || n == 1 && string(val) == "null":
+		return true
+	case n > 1 || val[0] != '[':
+		return false
+	}
+	eachElement(val, f)
+	return true
+}
+
+// gjsonMember is the first member named key of it, a valid JSON value,
+// as gjson's Get reads it; nil when it is not an object or has none.
+func gjsonMember(it []byte, key string) (val []byte) {
+	if len(it) == 0 || it[0] != '{' {
+		return nil
+	}
+	eachMember(it, func(k, v []byte) bool {
+		if keyIs(k, key) {
+			val = v
+			return false
+		}
+		return true
+	})
+	return val
+}
+
+// gjsonStr is gjson's Result.Str of raw, a valid JSON value: a string's
+// insides as they are when it has no escape, gjson's reading of them when
+// it has, and "" for any other kind of value. Nothing is copied for a
+// plain string: it points into raw.
+func gjsonStr(raw []byte) string {
+	if len(raw) < 2 || raw[0] != '"' {
+		return ""
+	}
+	if in := raw[1 : len(raw)-1]; bytes.IndexByte(in, '\\') < 0 {
+		return unsafe.String(unsafe.SliceData(in), len(in))
+	}
+	return gjson.ParseBytes(raw).Str
+}
+
+// gjsonString is gjson's Result.String() of raw, a valid JSON value or
+// nil for none: a string's gjsonStr, a number's or a list's or an
+// object's own text, "true" or "false", and "" for null and none.
+func gjsonString(raw []byte) string {
+	if len(raw) > 0 && raw[0] == '"' {
+		return gjsonStr(raw)
+	}
+	return gjson.ParseBytes(raw).String()
 }
 
 // marshalRaw is json.Marshal of v, or marshalPlain's encoding with

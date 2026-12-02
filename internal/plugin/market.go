@@ -19,7 +19,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/ghtoken"
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/source"
 	"github.com/yetone/magpie/internal/update"
 )
@@ -32,17 +34,27 @@ import (
 //go:embed market.json
 var builtinMarket []byte
 
+// builtinParsed is the built-in copy, parsed once; shared, so only read.
+var builtinParsed = sync.OnceValue(func() []Listing {
+	l, _ := parseMarket(builtinMarket)
+	return l
+})
+
 // MarketURL is where the list is kept; MAGPIE_PLUGIN_MARKET moves it, and
 // "off" keeps to the built-in copy.
 const MarketURL = "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json"
 
-// Listing is a plugin the market suggests.
+// Listing is a plugin the market suggests. One not Community is an
+// author's own package the list names, published from their repository
+// (the owner on magpie-community/plugins#479: PinK, WispTerm): the page
+// shows it to a search alone, under its publisher; it is never browsed,
+// suggested as an agent or called by a short name.
 type Listing struct {
 	Package   string            `json:"package"`
 	Name      string            `json:"name"`
 	Icon      string            `json:"icon,omitempty"`
 	Providers []string          `json:"providers,omitempty"` // OpenCode's ids of those it signs in to
-	Community bool              `json:"community,omitempty"` // written by magpie's community
+	Community bool              `json:"community,omitempty"` // written by magpie's community; see Listing
 	Replaces  string            `json:"replaces,omitempty"`  // the built-in subscription it does the work of
 	Kind      string            `json:"kind,omitempty"`      // "middleware" for gateway middleware, "agent" for an agent, "tools" for tools alone, "page" for a page alone; none for a provider
 	Summary   map[string]string `json:"summary,omitempty"`   // by language: en, zh
@@ -88,7 +100,16 @@ var (
 	marketErr  error // why marketList isn't a list just fetched; nil when it is
 	npmMu      sync.Mutex
 	npmCache   map[string]npmEntry // nil until read from npmCacheFile
+	// npmFailed is why npm's last ask of each package got no answer, and
+	// when: the hourly update look's Last checked says why, as a Check
+	// does (npmSaid). In memory only; npmMu held.
+	npmFailed = map[string]npmFail{}
 )
+
+type npmFail struct {
+	err error
+	at  time.Time
+}
 
 // npmEntry is what npm said of a package, and when; kept on disk beside
 // the market's copy, so a magpie just started shows it before npm answers.
@@ -106,6 +127,11 @@ var (
 	npmEach      = 6 * time.Second
 	npmAll       = 8 * time.Second
 )
+
+// npmAsks are the asks of npm under way, for the tests to wait on: one
+// outlives the Info that started it when Info didn't wait for it, or
+// stopped waiting at npmAll.
+var npmAsks sync.WaitGroup
 
 func npmCacheFile() string { return filepath.Join(filepath.Dir(marketCache()), "plugin-npm.json") }
 
@@ -149,11 +175,22 @@ func InfoCached(names []string) map[string]NPM {
 	c := npmCached()
 	out := map[string]NPM{}
 	for _, n := range names {
-		if e, ok := c[n]; ok {
+		if e, ok := c[n]; ok && !e.missingStale(time.Hour) {
 			out[n] = e.Info
 		}
 	}
 	return out
+}
+
+// missingStale is whether e is "not on npm" said over age ago: unknown
+// now, not missing. A package only the community repo's dist branch has
+// was kept as missing by builds before v0.1.2413 whenever the branch's
+// read was cut off (zhudabao8433 on Discord: PowerContext, installable the
+// day before, read Coming soon), and an ask that still can't read the
+// branch leaves that answer standing; a page told "unknown" offers
+// Install instead of a Coming soon nothing has confirmed.
+func (e npmEntry) missingStale(age time.Duration) bool {
+	return e.Info.Version == "" && time.Since(e.At) >= age
 }
 
 func marketCache() string { return filepath.Join(appdir.Cache(), "plugin-market.json") }
@@ -165,9 +202,11 @@ func parseMarket(b []byte) ([]Listing, error) {
 	}
 	out := r.Plugins[:0]
 	for _, l := range r.Plugins {
-		// magpie's community's alone: others' OpenCode plugins weren't
-		// written against magpie's sign-ins, and are found by a search
-		if l.Package != "" && pkgName.MatchString(l.Package) && l.Community {
+		// an author's own package is kept too, marked as not the
+		// community's (Community false): the page shows it to a search
+		// alone, and only the community's are browsed, suggested as
+		// agents or called by a short name (Community)
+		if l.Package != "" && pkgName.MatchString(l.Package) {
 			if l.Name == "" {
 				l.Name = l.Package
 			}
@@ -178,6 +217,17 @@ func parseMarket(b []byte) ([]Listing, error) {
 		return nil, errors.New("the list has no plugins")
 	}
 	return out, nil
+}
+
+// Community is the listings of l magpie's community wrote, in l's order.
+func Community(l []Listing) []Listing {
+	out := []Listing{}
+	for _, x := range l {
+		if x.Community {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // Market is the list of plugins magpie suggests: fetched at most every six
@@ -249,6 +299,8 @@ func fetchJSONFaithful(ctx context.Context, u string, limit int64) ([]byte, erro
 }
 
 func fetchJSONFrom(ctx context.Context, u string, limit int64, do func(*http.Client, *http.Request) (*http.Response, error)) ([]byte, error) {
+	// through plugin downloads' proxy, where Settings sets one
+	ctx = netproxy.Downloads(ctx)
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return nil, err
@@ -307,10 +359,11 @@ func (e *statusError) Error() string { return e.URL + ": " + e.Status }
 func npmPath(name string) string { return strings.Replace(url.PathEscape(name), "%40", "@", 1) }
 
 // Info is what npm says of each package, asked at most hourly: a few at a
-// time, and for no longer than npmAll in all (or ctx). A package npm didn't
-// answer for in time is what it said last, or missing when it never has;
-// its answer, when it comes, is kept for the next time. A package npm
-// doesn't have has no Version.
+// time, and for no longer than npmAll in all (or ctx). A package npm
+// answered for before is what it said last, at once, while it is asked
+// again; one it never answered for is waited on, and missing when it
+// doesn't answer in time. An answer, when it comes, is kept for the next
+// time. A package npm doesn't have has no Version.
 func Info(ctx context.Context, names []string) map[string]NPM {
 	return infoWithin(ctx, names, time.Hour)
 }
@@ -336,24 +389,45 @@ func infoWithin(ctx context.Context, names []string, age time.Duration) map[stri
 		}
 		asked[n] = true
 		e, hit := cache[n]
+		said := false
 		if hit {
-			out[n] = e.Info // what it said last, until it says otherwise
+			// what it said last, until it says otherwise
+			if !e.missingStale(time.Hour) {
+				out[n], said = e.Info, true
+			}
 			if time.Since(e.At) < age {
 				continue
 			}
 		}
-		wg.Add(1)
-		go func(n string) {
-			defer wg.Done()
+		// what it said last is the answer now, and npm's newer one is
+		// kept for the next ask: Discover's week waited up to npmAll on
+		// packages it already had an answer for (the owner, 11-27: 「这个
+		// 加载特别慢」). The update check (age 0) still waits for npm.
+		hold := !said || age == 0
+		if hold {
+			wg.Add(1)
+		}
+		npmAsks.Add(1)
+		go func(n string, hold bool) {
+			defer npmAsks.Done()
+			if hold {
+				defer wg.Done()
+			}
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			c, cancel := context.WithTimeout(bg, npmEach)
-			info, ok := npmInfo(c, n)
+			info, err := npmAsk(c, n)
 			cancel()
-			if !ok {
-				return // npm didn't answer: what it said last
+			if err != nil && !errors.Is(err, errNotFound) {
+				// npm didn't answer: what it said last, and why not
+				npmMu.Lock()
+				npmFailed[n] = npmFail{err, time.Now()}
+				npmMu.Unlock()
+				return
 			}
+			// not on npm: known, and kept, as no version
 			npmMu.Lock()
+			delete(npmFailed, n)
 			npmCached()[n] = npmEntry{info, time.Now()}
 			saveNPM()
 			npmMu.Unlock()
@@ -362,7 +436,7 @@ func infoWithin(ctx context.Context, names []string, age time.Duration) map[stri
 				out[n] = info
 			}
 			mu.Unlock()
-		}(n)
+		}(n, hold)
 	}
 	npmMu.Unlock()
 	done := make(chan struct{})
@@ -394,7 +468,9 @@ type npmLatest struct {
 		Name string `json:"name"`
 	} `json:"_npmUser"`
 	Magpie struct {
-		Icon string `json:"icon"`
+		Icon    string          `json:"icon"`
+		Name    string          `json:"name"`
+		Summary json.RawMessage `json:"summary"`
 	} `json:"magpie"`
 }
 
@@ -433,14 +509,6 @@ func repoURL(v any) string {
 	return s
 }
 
-func npmInfo(ctx context.Context, name string) (NPM, bool) {
-	info, err := npmAsk(ctx, name)
-	if err != nil {
-		return NPM{}, errors.Is(err, errNotFound) // not on npm: known, and kept
-	}
-	return info, true
-}
-
 // npmAsk is what npm says of the package now, or why it said nothing:
 // errNotFound when it has no such package.
 func npmAsk(ctx context.Context, name string) (NPM, error) {
@@ -465,6 +533,12 @@ func npmAsk(ctx context.Context, name string) (NPM, error) {
 	var weekly int
 	go func() {
 		defer wg.Done()
+		// npm's download counts are npm's own (api.npmjs.org): a registry
+		// the user named has none, and a network that allows only it
+		// warns of every request to npm (#8233), so they go unsaid
+		if _, _, official := npmBase(name); !official {
+			return
+		}
 		b, err := fetchJSON(ctx, npmDownloads+"/downloads/point/last-week/"+npmPath(name), 64<<10)
 		if err != nil {
 			return
@@ -597,6 +671,9 @@ func searchNPM(ctx context.Context, text string, keep func(string, []string) boo
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
 	}
+	if plain := PlainKeywords(text); len(r.Objects) == 0 && plain != text {
+		return searchNPM(ctx, plain, keep)
+	}
 	var out []Hit
 	for _, o := range r.Objects {
 		p := o.Package
@@ -611,6 +688,24 @@ func searchNPM(ctx context.Context, text string, keep func(string, []string) boo
 	return out, nil
 }
 
+// PlainKeywords is a search's text with each keywords: qualifier as the
+// plain word it names: "keywords:pi-package rename" is "pi-package
+// rename". npmmirror (the 「国内镜像」 switch, or a user's own registry
+// pointed at it) knows no qualifier and answers {"objects":[],"total":0}
+// to any text that has one, while its plain search finds the packages
+// with the keyword (eachg0 on X: pi-rename not found), so a search that
+// came back empty is asked again in plain words and the keyword is
+// checked here.
+func PlainKeywords(text string) string {
+	f := strings.Fields(text)
+	for i, w := range f {
+		if k, ok := strings.CutPrefix(w, "keywords:"); ok && k != "" {
+			f[i] = strings.ReplaceAll(k, ",", " ")
+		}
+	}
+	return strings.Join(f, " ")
+}
+
 // Page is a package's page: its README and when it last changed.
 type Page struct {
 	Readme  string    `json:"readme"`
@@ -620,17 +715,43 @@ type Page struct {
 // Readme is the package's README, as npm has it, or — for a plugin added
 // from a folder on this computer or a git repository — the one its folder
 // carries.
-func Readme(ctx context.Context, name string) (Page, error) {
+func Readme(ctx context.Context, name string) (Page, error) { return ReadmeIn(ctx, name, "") }
+
+// ReadmeIn is Readme in the reader's language (the UI's, "zh-CN", "ja"):
+// the README a package carries named for it (README.zh-CN.md, README_zh.md
+// and the like) in place of its README.md, from its folder where it is
+// installed and from npm's or GitHub's copy where it isn't. Without one,
+// or with lang "" or English, the README.md.
+func ReadmeIn(ctx context.Context, name, lang string) (page Page, err error) {
 	if IsGit(name) {
+		// a git plugin's date is its release's or tag's (#5206, hoomoli),
+		// asked beside the README, not after it. It is optional: a lookup
+		// that fails leaves the README and the date it came with
+		date := make(chan time.Time, 1)
+		go func() { date <- githubDateKept(ctx, name) }()
+		defer func() {
+			if at := <-date; err == nil && !at.IsZero() {
+				page.Updated = at
+			}
+		}()
 		// one not installed yet (a repository tagged magpie-plugin): its
 		// README as GitHub has it
 		if _, err := os.Stat(Target(name)); err != nil {
 			if repo := githubRepo(name); repo != "" {
+				if r, ok := cachedReadme(ctx, name); ok {
+					return Page{Readme: r}, nil
+				}
+				if r, ok := githubLangReadme(ctx, repo, lang); ok {
+					return Page{Readme: r}, nil
+				}
 				return githubReadme(ctx, repo)
 			}
 		}
 	}
 	if IsPath(name) || IsGit(name) {
+		if p, ok := folderLangReadme(Target(name), lang); ok {
+			return p, nil
+		}
 		return folderReadme(Target(name))
 	}
 	if !pkgName.MatchString(name) {
@@ -638,6 +759,14 @@ func Readme(ctx context.Context, name string) (Page, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
+	if p, ok := folderLangReadme(Target(name), lang); ok {
+		return p, nil // installed: its own file, as it was installed
+	}
+	// the copy the community repo keeps, before npm, which a human check
+	// can stand in front of
+	if r, ok := cachedReadme(ctx, name); ok {
+		return Page{Readme: r}, nil
+	}
 	b, err := fetchNPM(ctx, name, "/"+npmPath(name), 32<<20)
 	if err != nil {
 		// one npm doesn't have (yet): the README the community repo's
@@ -652,15 +781,25 @@ func Readme(ctx context.Context, name string) (Page, error) {
 		return Page{}, err
 	}
 	var d struct {
-		Readme string               `json:"readme"`
-		Time   map[string]time.Time `json:"time"`
+		Readme   string               `json:"readme"`
+		Time     map[string]time.Time `json:"time"`
+		DistTags map[string]string    `json:"dist-tags"`
 	}
 	if err := json.Unmarshal(b, &d); err != nil {
-		return Page{}, err
+		// a page that isn't npm's entry (a human check, a portal)
+		return Page{}, errors.New("the answer isn't the package's page; npm may be asking for a human check")
 	}
 	const most = 200 << 10
 	if len(d.Readme) > most {
 		d.Readme = d.Readme[:most]
+	}
+	// the registry's entry holds the README.md alone; one named for the
+	// reader's language is in the package's files, which only the public
+	// registry's copy is asked of jsDelivr for
+	if _, _, official := npmBase(name); official {
+		if r, ok := npmLangReadme(ctx, name, d.DistTags["latest"], lang); ok {
+			d.Readme = r
+		}
 	}
 	return Page{Readme: d.Readme, Updated: d.Time["modified"]}, nil
 }
@@ -738,7 +877,11 @@ func installedOwn(spec string) (own struct {
 	Icon string `json:"icon"`
 	Name string `json:"name"`
 }) {
-	b, err := os.ReadFile(filepath.Join(Target(spec), "package.json"))
+	target := Target(spec)
+	if st, err := os.Stat(target); err == nil && !st.IsDir() {
+		target = filepath.Dir(target)
+	}
+	b, err := os.ReadFile(filepath.Join(target, "package.json"))
 	if err != nil {
 		return own
 	}
@@ -767,12 +910,52 @@ func ownName(said string) string {
 	return n
 }
 
+// ownSummary is what a package.json's magpie.summary says of the package,
+// by language ("en", "zh"), as its card shows it (#3608): a sentence a
+// language, trimmed, of at most 300 bytes on one line, with nothing that
+// could make it read as other text (control or format characters, a bidi
+// override); a language that says anything else is left out, and nil is
+// none. Not an object of strings at all is none too, never a failed read
+// of the whole package.json.
+func ownSummary(raw json.RawMessage) map[string]string {
+	var said map[string]any
+	if len(raw) == 0 || json.Unmarshal(raw, &said) != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for lang, v := range said {
+		s, ok := v.(string)
+		l, t := strings.TrimSpace(lang), strings.TrimSpace(s)
+		if !ok || l == "" || len(l) > 12 || t == "" || len(t) > 300 || !utf8.ValidString(t) || !utf8.ValidString(l) {
+			continue
+		}
+		bad := false
+		for _, r := range l + t {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				bad = true
+				break
+			}
+		}
+		if !bad {
+			out[l] = t
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Upgrade installs the newest version of one plugin: npm's, or its git
 // repository's commit now. One bun won't install says why.
 func Upgrade(ctx context.Context, name string) error {
+	name = WithoutUser(name)
 	for _, e := range Load().Plugins {
 		if (Name(e.Spec) == name || e.Spec == name) && IsGit(e.Spec) {
 			err := reinstall(ctx, e.Spec)
+			if err == nil {
+				settleWaiting()
+			}
 			Restart()
 			return err
 		}
@@ -795,11 +978,12 @@ func Icon(spec, id string) string {
 	l := marketList
 	marketMu.Unlock()
 	if l == nil {
-		if b, err := os.ReadFile(marketCache()); err == nil {
-			l, _ = parseMarket(b)
-		}
+		// parsed once for each copy, not for each plugin each look: the
+		// Providers page parsed it for every plugin's row each poll, 13 MB
+		// of what twenty polls allocated with real accounts
+		l, _ = filememo.Read("plugin-market", marketCache(), parseMarket)
 		if l == nil {
-			l, _ = parseMarket(builtinMarket)
+			l = builtinParsed()
 		}
 	}
 	pkg := Name(spec)
@@ -811,7 +995,7 @@ func Icon(spec, id string) string {
 	if ic, ok := otherIcons[pkg]; ok {
 		return ic
 	}
-	for _, x := range l {
+	for _, x := range Community(l) {
 		for _, p := range x.Providers {
 			if p == id && x.Icon != "" {
 				return x.Icon

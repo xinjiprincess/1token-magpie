@@ -14,12 +14,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/backup"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -102,7 +102,7 @@ type Selection struct {
 var configFields = strings.Fields(`id name preset key keys keyName keyProtocol keyWeight keyPlan accessKeyID secretAccessKey chat responses anthropic gemini decide baseAPI fallback routing sink affinity maxConcurrency accountConcurrency accountWeights queueLimit queueWait maxRPM quotaRest quotaResetAt restCap limitRestOff priceRate countFree rateWindows headers extraBody replyHeaders codexAsSent promptAsWritten additionalTools patience nativeCompaction passUserAgent pinUpstream authHeader proxy accountProxies accountModels accountCaps accountWindowCaps capStop capCareful accountNames balanceURL balancePath balanceMethod balanceToken zhipuTeam vertex modelsURL models noModels bestInFamily pickedFrom delisted refreshEvery autoInclude unlisted hiddenDrawers off contexts family catalog website keysUrl hidden quiet tucked`)
 var secretFields = strings.Fields(`key keys accessKeyID secretAccessKey balanceToken headers proxy accountProxies extraBody`)
 
-var npmName = regexp.MustCompile(`^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$`)
+var npmName = lazyre.New(`^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$`)
 
 func portablePlugin(spec string) bool {
 	if plugin.IsPath(spec) || strings.HasPrefix(spec, "git+file:") {

@@ -21,10 +21,20 @@ const (
 	// and OpenCode Go (https://opencode.ai/docs/go) bill DeepSeek's models
 	// at, neither of which names a holiday
 	PeakWeekdays Peak = "weekdays"
+	// PeakOllama is Ollama Cloud's: 12:00 to 18:00 UTC, Monday to Friday
+	// (https://ollama.com/pricing: off-peak outside 12:00 and 18:00 UTC on
+	// weekdays, and all of Saturday and Sunday), where its
+	// off-peak rows are half its peak ones and models.dev lists the
+	// off-peak row as the price. It names no holiday.
+	PeakOllama Peak = "ollama"
 )
 
+// Peaks are every Peak a price can carry, but none.
+var Peaks = []Peak{PeakDeepSeek, PeakWeekdays, PeakOllama}
+
 // PeakFactor is what a call in the peak hours costs, times the off-peak
-// list price: DeepSeek's off-peak rates are half its peak rates.
+// list price: DeepSeek's off-peak rates are half its peak rates, and so
+// are Ollama Cloud's.
 const PeakFactor = 2
 
 // At is whether a call made at t is in the peak hours. A zero time, a
@@ -37,7 +47,11 @@ func (k Peak) At(t time.Time) bool {
 	if wd := u.Weekday(); wd == time.Saturday || wd == time.Sunday {
 		return false
 	}
-	if h := u.Hour(); !(h >= 1 && h < 4 || h >= 6 && h < 10) {
+	h := u.Hour()
+	if k == PeakOllama {
+		return h >= 12 && h < 18
+	}
+	if !(h >= 1 && h < 4 || h >= 6 && h < 10) {
 		return false
 	}
 	// the peak hours are 09:00 to 18:00 in China, so a holiday's date is
@@ -50,6 +64,18 @@ func (k Peak) At(t time.Time) bool {
 func (p Price) In(t time.Time) Price {
 	if !p.Peak.At(t) {
 		p.Peak = ""
+		return p
+	}
+	return p.AtPeak()
+}
+
+// AtPeak is the price a call made in p's peak hours is billed at:
+// PeakFactor times p, holding at every hour. A price with no peak hours is
+// itself. In gives it for a call whose time is known; a sum of calls of
+// which some were made in the peak hours (the Sessions page's) prices
+// those at it.
+func (p Price) AtPeak() Price {
+	if p.Peak == "" {
 		return p
 	}
 	p = p.Times(PeakFactor)
