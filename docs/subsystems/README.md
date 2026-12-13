@@ -17,6 +17,7 @@ These pages describe current responsibilities, runtime paths, state, and contrac
 | Providers, keys, subscription accounts, refresh and allowance | [Providers and accounts](providers-accounts.md) |
 | Owner-bound gateway embedding, parent vault and inference admission | [Managed model core](managed-model-core.md) |
 | Selective model export, encrypted files, and transfer to Xfriend | [Model transfer](model-transfer.md) |
+| Local Xbot and Xfriend model sources using Magpie's live gateway | [Desktop harness connections](harness-link.md) |
 | Instructions, MCP servers, skills and RTK written into agents | [Library](library.md) |
 | One MCP server, magpie, given to every agent in place of the Library's servers | [MCP router](mcp-router.md) |
 | Memory shared by every agent: the memory MCP server, the digest in instructions, the Memory tab | [Memory](memory.md) |

@@ -6224,3 +6224,10 @@ body.linux .action-confirm::backdrop { -webkit-backdrop-filter: none; backdrop-f
 .xfriend-export input[type="password"] { box-sizing: border-box; width: 100%; margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card-2); color: var(--fg); font: inherit; }
 .xfriend-export > label { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; line-height: 1.5; }
 .xfriend-export .xfriend-transfer-items .row { min-height: 44px; }
+.harness-link { max-width: min(480px, calc(100vw - 28px)); max-height: calc(100vh - 32px); overflow: auto; }
+.harness-link .harness-targets { display: flex; flex-wrap: wrap; gap: 16px; }
+.harness-link label { display: flex; gap: 8px; align-items: baseline; padding-block: 5px; overflow-wrap: anywhere; }
+.harness-link .harness-models { max-height: 36vh; overflow: auto; margin-block: 12px; }
+.harness-link fieldset { margin: 6px 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.harness-link .harness-connection { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.harness-link .harness-status:not(:empty) { margin-bottom: 12px; }

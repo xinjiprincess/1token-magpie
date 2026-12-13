@@ -254,6 +254,9 @@ func modelAllowed(who access.Identity, p provider.Provider, model string) bool {
 
 // modelListed is modelAllowed by the key's models alone.
 func modelListed(who access.Identity, p provider.Provider, model string) bool {
+	if who.Harness {
+		return who.Allows(p.ID + "/" + p.ListedModelID(model))
+	}
 	if allows(who, p.ID+"/"+model) {
 		return true
 	}
@@ -274,6 +277,9 @@ func memberAllowed(who access.Identity, m provider.Member) bool {
 
 // groupNamed says the key names the routing group g itself.
 func groupNamed(who access.Identity, g provider.Group) bool {
+	if who.Harness {
+		return g.ID != "" && who.Allows(g.Ref(), provider.GroupPrefix+g.ID)
+	}
 	return g.ID != "" && (allows(who, provider.GroupPrefix+g.ID) || who.Allows(g.Ref()))
 }
 
@@ -294,7 +300,7 @@ func groupAllowed(who access.Identity, g provider.Group, ms []provider.Member) b
 		return false
 	}
 	who.Spent = nil
-	return groupNamed(who, g) || (foundGroup(g) || who.AccountModels) && membersAllowed(who, ms)
+	return groupNamed(who, g) || !who.Harness && (foundGroup(g) || who.AccountModels) && membersAllowed(who, ms)
 }
 
 // groupBarred says the routing group g is bound to some gateway keys
@@ -428,6 +434,9 @@ func (k *keyList) entryAllowed(e provider.Entry) bool {
 	who := k.who
 	if !who.Restricted() {
 		return true
+	}
+	if who.Harness && !who.Allows(e.ID) {
+		return false
 	}
 	if e.Group != "" {
 		g, ms, ok := k.find(e.ID)

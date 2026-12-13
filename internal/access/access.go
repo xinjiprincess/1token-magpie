@@ -331,6 +331,7 @@ type Identity struct {
 	MCP      []string
 	Quotas   bool
 	ReadOnly bool
+	Harness  bool // local desktop connection with an exact model list
 	// Browser: the key may connect the Magpie Browser extension and do
 	// nothing else (Key.Browser).
 	Browser bool
@@ -528,14 +529,25 @@ func Default(secret string) bool {
 func Export() ([]Key, error) {
 	mu.Lock()
 	defer mu.Unlock()
-	return load()
+	keys, err := load()
+	return slices.DeleteFunc(keys, func(k Key) bool { return HarnessSecret(k.Secret) }), err
 }
 
 // Restore replaces the gateway credentials when restoring their settings.
 func Restore(keys []Key) error {
 	mu.Lock()
 	defer mu.Unlock()
-	return save(slices.Clone(keys))
+	local, err := load()
+	if err != nil {
+		return err
+	}
+	restored := slices.DeleteFunc(slices.Clone(keys), func(k Key) bool { return HarnessSecret(k.Secret) })
+	for _, k := range local {
+		if HarnessSecret(k.Secret) {
+			restored = append(restored, k)
+		}
+	}
+	return save(restored)
 }
 
 func random(n int) (string, error) {
@@ -644,6 +656,12 @@ func Update(action string, in Change) (string, error) {
 		i := slices.IndexFunc(keys, func(k Key) bool { return k.ID == in.Key })
 		if i < 0 {
 			return "", errors.New("Key not found")
+		}
+		if HarnessSecret(keys[i].Secret) {
+			switch action {
+			case "rotate-key", "models-key", "aliases-key", "accounts-key", "mcp-key", "quotas-key", "access-key", "issuer-key", "admin-key", "memory-key", "copy-key":
+				return "", errors.New("Manage this desktop connection on Magpie's Agents page")
+			}
 		}
 		defaultKey := keys[i].LAN || keys[i].ID == settings.Shared().LANKeyID
 		if defaultKey {

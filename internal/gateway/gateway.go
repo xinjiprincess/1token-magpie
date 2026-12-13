@@ -61,6 +61,9 @@ func TokenFor(agent string) string { return Token + "-" + agent }
 // agentOf is the agent a request came from: the one its token names
 // (TokenFor), else the one its User-Agent does.
 func agentOf(r *http.Request) string {
+	if access.Caller(r.Context()).Harness {
+		return "harness"
+	}
 	if id := pathAgent(r); id != "" {
 		return id
 	}
@@ -1205,7 +1208,7 @@ func (s *Server) Handler() http.Handler {
 	// agent's Retry-After is bounded on the way out (retryCapped); a
 	// caller the gateway is shared with isn't told how it was routed
 	// (routingUntold)
-	return socketEntry(s.dumpFirst(retryCapped(s.counted(headerLogged(holdCatalog(corsGuard(callerGuard(routingUntold(readOnlyGuard(mux, keySurfaceGuard(mux, withCaller(keptBodyRequests(keyLimited(agentHeld(s.keySessions(mux, s.keySlots(mux, mux)))))))))))))))))
+	return socketEntry(harnessGuard(s.dumpFirst(retryCapped(s.counted(headerLogged(holdCatalog(corsGuard(callerGuard(routingUntold(readOnlyGuard(mux, keySurfaceGuard(mux, withCaller(keptBodyRequests(keyLimited(agentHeld(s.keySessions(mux, s.keySlots(mux, mux))))))))))))))))))
 }
 
 // routes are the client APIs, each by its pattern: readOnlyGuard reads
@@ -2079,6 +2082,9 @@ func viaOf(e provider.Entry) []string {
 // catalogFor is the catalog as the agent asking is shown it.
 func catalogFor(r *http.Request) []provider.Entry {
 	agent := agentOf(r)
+	if access.Caller(r.Context()).Harness {
+		agent = ""
+	}
 	shown, _ := provider.CatalogFor(agent)
 	return keyListed(r, shown, provider.ModelOff(agent))
 }
@@ -2169,6 +2175,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	data := []map[string]any{}
+	harness := access.Caller(r.Context()).Harness
 	kinds, err := listKinds(r)
 	chat, images, videos := kinds.chat, kinds.image, kinds.video
 	if err != nil {
@@ -2186,7 +2193,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		} else {
 			labels := provider.LabelsFor(agent, shown)
 			// for another magpie: how it searches the web for each model
-			magpie := r.Header.Get(provider.DrawersHeader) != ""
+			magpie := !harness && r.Header.Get(provider.DrawersHeader) != ""
 			searches := magpie && canSearch()
 			// for another magpie, what each model costs here, so its usage
 			// there is counted at the same price: told only to this computer
@@ -2224,7 +2231,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			// listed every model twice, and a gateway has no Agents page
 			// to pick its models on (qQianye on X)
 			rows, ids, only := slices.Clip(shown), map[int]string{}, false
-			if !magpie && provider.BareModelIDs() {
+			if !magpie && !harness && provider.BareModelIDs() {
 				bares := provider.BareEntries(shown)
 				if only = provider.BareOnly(); only {
 					at, bare := provider.OnlyBare(shown, bares)
@@ -2312,19 +2319,19 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if images || r.Header.Get(provider.DrawersHeader) != "" {
+	if !harness && (images || r.Header.Get(provider.DrawersHeader) != "") {
 		data = append(data, drawerObjects(r)...)
 	}
-	if videos || r.Header.Get(provider.VideomakersHeader) != "" {
+	if !harness && (videos || r.Header.Get(provider.VideomakersHeader) != "") {
 		data = append(data, videomakerObjects(r)...)
 	}
-	if kinds.embedding {
+	if !harness && kinds.embedding {
 		data = append(data, retrievalObjects(r, catalog.ServesEmbedding)...)
 	}
-	if kinds.rerank {
+	if !harness && kinds.rerank {
 		data = append(data, retrievalObjects(r, catalog.ServesRerank)...)
 	}
-	if r.Header.Get(provider.DecidersHeader) != "" {
+	if !harness && r.Header.Get(provider.DecidersHeader) != "" {
 		// the decision models its own pickers offer: of a provider with
 		// picks (OpenRouter's twenty-odd), the picked ones, so another
 		// magpie lists what its Gateway page shows (GokoShiki on Discord)
@@ -2731,6 +2738,12 @@ func (s *Server) handle(from provider.Protocol) http.HandlerFunc {
 		body, ok := s.requestBody(w, r, from)
 		if !ok {
 			return
+		}
+		if who := access.Caller(r.Context()); who.Harness {
+			if requested := modelOf(body); !who.Allows(requested) {
+				writeError(w, from, http.StatusForbidden, keyModelError(who, requested))
+				return
+			}
 		}
 		var err error
 		var model string

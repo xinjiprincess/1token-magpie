@@ -26,6 +26,7 @@ import (
 	"github.com/yetone/magpie/internal/davsync"
 	"github.com/yetone/magpie/internal/fasttools"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/harnesslink"
 	"github.com/yetone/magpie/internal/imagemcp"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/netproxy"
@@ -398,6 +399,12 @@ func servesPages(args []string) bool {
 }
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "harness-link" {
+		if len(args) != 2 || args[1] != "--stdio" {
+			return fmt.Errorf("usage: magpie harness-link --stdio")
+		}
+		return harnesslink.Serve(os.Stdin, os.Stdout)
+	}
 	// Explicit model-only export must precede startUp and catalog/client sync.
 	if len(args) > 0 && args[0] == "model-transfer" {
 		if len(args) != 2 || args[1] != "--stdio" {

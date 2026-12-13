@@ -16016,6 +16016,11 @@ function atAddress(urls, origin) {
 // view goes down with it. The button stays at the view's foot however long
 // the list is; with the sheet already open it takes the view down to it,
 // and it steps aside while the sheet's head is in sight.
+if (!web && mode !== "panel") {
+  const link = $("#harnessLink");
+  link.hidden = false;
+  link.onclick = () => import("./harnesslink.js").then(m => m.showHarnessLink(api, t)).catch(statusErr);
+}
 // Model-only transfer: credentials never pass through this preview dialog.
 $("#sendXfriend").onclick = () => {
   if (web) { window.location.href = "xfriend://models/import?source=magpie"; return; }

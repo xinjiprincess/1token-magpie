@@ -251,6 +251,9 @@ func Check(secret string) (Identity, error) {
 	}
 	i := slices.IndexFunc(keys, func(k Key) bool { return subtle.ConstantTimeCompare([]byte(secret), []byte(k.Secret)) == 1 })
 	if i < 0 {
+		if HarnessSecret(secret) {
+			return Identity{}, errUnknown
+		}
 		s := settings.Load()
 		// A read-only config directory may prevent the first store write. Never
 		// fall back after either durable marker exists, or to a revoked mirror.
@@ -336,6 +339,9 @@ func ScopeBrowser(id string) error {
 
 // identityOf is who k is, folded into its issuer when it has one.
 func identityOf(k Key, keys []Key, now time.Time) (Identity, error) {
+	if HarnessSecret(k.Secret) {
+		return Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More, Models: k.Models, Expires: k.Expires, Harness: true}, nil
+	}
 	// the account groups the key names, as they are now (LeiWang_2000
 	// on X): read once, for the key and its issuer
 	var groups []AccountGroup

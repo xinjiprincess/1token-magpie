@@ -1862,6 +1862,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	sessionManageRoutes(mux, w)
 	backupRoutes(mux, w)
 	modelTransferRoutes(mux, w)
+	harnessLinkRoutes(mux, w, agent.OpenAppLink)
 	dataFolderRoutes(mux, w)
 	restartRoutes(mux, w)
 	mtlsRoutes(mux, w)
